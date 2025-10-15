@@ -153,8 +153,8 @@ const ShmemCallbacks CheckpointerShmemCallbacks = {
 	.init_fn = CheckpointerShmemInit,
 };
 
-/* interval for calling AbsorbSyncRequests in CheckpointWriteDelay */
-#define WRITES_PER_ABSORB		1000
+/* Checkpoint pages processed between checks for pending sync requests */
+#define PAGES_PER_ABSORB		1000
 
 /* Maximum number of checkpointer requests to process in one batch */
 #define CKPT_REQ_BATCH_SIZE 10000
@@ -776,8 +776,10 @@ FastCheckpointRequested(void)
 /*
  * CheckpointWriteDelay -- control rate of checkpoint
  *
- * This function is called after each page write performed by
- * CheckPointBuffers(). It is responsible for throttling its write rate to hit
+ * This function is called after each batch of page writes performed by
+ * CheckPointBuffers(); npages is the number of pages the call represents
+ * (including pages that were scanned but did not need writing). It is
+ * responsible for throttling the checkpoint's write rate to hit
  * checkpoint_completion_target.
  *
  * The checkpoint request flags should be passed in; currently the only one
@@ -787,23 +789,27 @@ FastCheckpointRequested(void)
  * fraction between 0.0 meaning none, and 1.0 meaning all done.
  */
 void
-CheckpointWriteDelay(int flags, double progress)
+CheckpointWriteDelay(int flags, double progress, int npages)
 {
-	static int	absorb_counter = WRITES_PER_ABSORB;
+	static int	absorb_counter = PAGES_PER_ABSORB;
 
 	/* Do nothing if checkpoint is being executed by non-checkpointer process */
 	if (!AmCheckpointerProcess())
 		return;
 
+	absorb_counter -= npages;
+
 	/*
-	 * Perform the usual duties and take a nap, unless we're behind schedule,
-	 * in which case we just try to catch up as quickly as possible.
+	 * While we're on schedule, perform the usual duties and sleep for up to
+	 * one interval per page processed. Recheck after each interval so we can
+	 * stop delaying if we fall behind or a fast checkpoint is requested.
 	 */
-	if (!(flags & CHECKPOINT_FAST) &&
-		!ShutdownXLOGPending &&
-		!ShutdownRequestPending &&
-		!FastCheckpointRequested() &&
-		IsCheckpointOnSchedule(progress))
+	while (npages-- > 0 &&
+		   !(flags & CHECKPOINT_FAST) &&
+		   !ShutdownXLOGPending &&
+		   !ShutdownRequestPending &&
+		   !FastCheckpointRequested() &&
+		   IsCheckpointOnSchedule(progress))
 	{
 		if (ConfigReloadPending)
 		{
@@ -814,11 +820,14 @@ CheckpointWriteDelay(int flags, double progress)
 		}
 
 		AbsorbSyncRequests();
-		absorb_counter = WRITES_PER_ABSORB;
+		absorb_counter = PAGES_PER_ABSORB;
 
 		CheckArchiveTimeout();
 
-		/* Report interim statistics to the cumulative stats system */
+		/*
+		 * Report inside the loop so fast checkpoints skip this work. After
+		 * the first report, the call returns immediately.
+		 */
 		pgstat_report_checkpointer();
 
 		/*
@@ -831,19 +840,22 @@ CheckpointWriteDelay(int flags, double progress)
 				  100,
 				  WAIT_EVENT_CHECKPOINT_WRITE_DELAY);
 		ResetLatch(MyLatch);
-	}
-	else if (--absorb_counter <= 0)
-	{
-		/*
-		 * Absorb pending fsync requests after each WRITES_PER_ABSORB write
-		 * operations even when we don't sleep, to prevent overflow of the
-		 * fsync request queue.
-		 */
-		AbsorbSyncRequests();
-		absorb_counter = WRITES_PER_ABSORB;
+
+		if (ProcSignalBarrierPending)
+			ProcessProcSignalBarrier();
 	}
 
-	/* Check for barrier events. */
+	/*
+	 * Even when we don't sleep, periodically absorb sync requests from other
+	 * processes to keep the fsync request queue from overflowing.
+	 */
+	if (absorb_counter <= 0)
+	{
+		AbsorbSyncRequests();
+		absorb_counter = PAGES_PER_ABSORB;
+	}
+
+	/* Process pending barriers even when we skip the delay loop */
 	if (ProcSignalBarrierPending)
 		ProcessProcSignalBarrier();
 }
