@@ -81,10 +81,6 @@
 #define LocalBufHdrGetBlock(bufHdr) \
 	LocalBufferBlockPointers[-((bufHdr)->buf_id + 2)]
 
-/* Bits in SyncOneBuffer's return value */
-#define BUF_WRITTEN				0x01
-#define BUF_REUSABLE			0x02
-
 #define RELS_BSEARCH_THRESHOLD		20
 
 /*
@@ -680,8 +676,6 @@ static bool PinBufferForCheckpoint(BufferDesc *buf);
 static void PinBuffer_Locked(BufferDesc *buf);
 static void UnpinBuffer(BufferDesc *buf);
 static void UnpinBufferNoOwner(BufferDesc *buf);
-static int	SyncOneBuffer(int buf_id, bool skip_recently_used,
-						  WritebackContext *wb_context);
 static void WaitIO(BufferDesc *buf);
 static void AbortBufferIO(Buffer buffer);
 static void shared_buffer_write_error_callback(void *arg);
@@ -4118,6 +4112,90 @@ CheckPointBuffers(int flags)
 }
 
 /*
+ * Clean dirty reusable buffers.
+ *
+ * This is the bgwriter's LRU cleaning scan. It works forward from
+ * next_to_clean and stops after scanning num_to_scan buffers, finding enough
+ * reusable buffers, or hitting lru_maxpages. BgBufferSync() is long and
+ * complicated, so this helps simplify it. It also allows us to directly test
+ * background writer write combining logic.
+ */
+static int
+BgwriterWriteBuffers(int lru_maxpages, WritebackContext *wb_context,
+					 int *next_to_clean, uint32 *next_passes,
+					 int *num_to_scan, int *reusable_buffers,
+					 int upcoming_alloc_est, bool *maxwritten_clean)
+{
+	int			num_written = 0;
+	int			to_scan = *num_to_scan;
+	int			reusable = *reusable_buffers;
+
+	*maxwritten_clean = false;
+
+	/* Execute the LRU scan */
+	while (to_scan > 0 && reusable < upcoming_alloc_est)
+	{
+		uint64		buf_state;
+		BufferDesc *bufHdr;
+		BufferTag	tag;
+
+		/* Reserve space for the pin before taking the header lock. */
+		ReservePrivateRefCountEntry();
+		ResourceOwnerEnlarge(CurrentResourceOwner);
+
+		bufHdr = GetBufferDescriptor(*next_to_clean);
+
+		buf_state = LockBufHdr(bufHdr);
+		if (BUF_STATE_GET_REFCOUNT(buf_state) != 0 ||
+			BUF_STATE_GET_USAGECOUNT(buf_state) != 0)
+		{
+			UnlockBufHdr(bufHdr);
+			goto next_buffer;
+		}
+
+		reusable++;
+
+		if (!(buf_state & BM_VALID) || !(buf_state & BM_DIRTY))
+		{
+			UnlockBufHdr(bufHdr);
+			goto next_buffer;
+		}
+
+		/* Pin the selected buffer and release the header lock. */
+		PinBuffer_Locked(bufHdr);
+
+		FlushUnlockedBuffer(bufHdr, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL);
+
+		/* Snapshot the tag before unpinning */
+		tag = bufHdr->tag;
+		UnpinBuffer(bufHdr);
+
+		ScheduleBufferTagsForWriteback(wb_context, tag, 1, IOCONTEXT_NORMAL);
+
+		num_written++;
+
+next_buffer:
+		to_scan--;
+		if (++(*next_to_clean) >= NBuffers)
+		{
+			*next_to_clean = 0;
+			(*next_passes)++;
+		}
+
+		if (num_written >= lru_maxpages)
+		{
+			*maxwritten_clean = true;
+			break;
+		}
+	}
+
+	*num_to_scan = to_scan;
+	*reusable_buffers = reusable;
+
+	return num_written;
+}
+
+/*
  * BgBufferSync -- Write out some dirty buffers in the pool.
  *
  * This is called periodically by the background writer process.
@@ -4167,6 +4245,7 @@ BgBufferSync(WritebackContext *wb_context)
 	int			num_to_scan;
 	int			num_written;
 	int			reusable_buffers;
+	bool		maxwritten_clean;
 
 	/* Variables for final smoothed_density update */
 	long		new_strategy_delta;
@@ -4348,31 +4427,13 @@ BgBufferSync(WritebackContext *wb_context)
 	num_written = 0;
 	reusable_buffers = reusable_buffers_est;
 
-	/* Execute the LRU scan */
-	while (num_to_scan > 0 && reusable_buffers < upcoming_alloc_est)
-	{
-		int			sync_state = SyncOneBuffer(next_to_clean, true,
-											   wb_context);
+	num_written = BgwriterWriteBuffers(bgwriter_lru_maxpages, wb_context,
+									   &next_to_clean, &next_passes,
+									   &num_to_scan, &reusable_buffers,
+									   upcoming_alloc_est, &maxwritten_clean);
 
-		if (++next_to_clean >= NBuffers)
-		{
-			next_to_clean = 0;
-			next_passes++;
-		}
-		num_to_scan--;
-
-		if (sync_state & BUF_WRITTEN)
-		{
-			reusable_buffers++;
-			if (++num_written >= bgwriter_lru_maxpages)
-			{
-				PendingBgWriterStats.maxwritten_clean++;
-				break;
-			}
-		}
-		else if (sync_state & BUF_REUSABLE)
-			reusable_buffers++;
-	}
+	if (maxwritten_clean)
+		PendingBgWriterStats.maxwritten_clean++;
 
 	PendingBgWriterStats.buf_written_clean += num_written;
 
@@ -4410,79 +4471,6 @@ BgBufferSync(WritebackContext *wb_context)
 
 	/* Return true if OK to hibernate */
 	return (bufs_to_lap == 0 && recent_alloc == 0);
-}
-
-/*
- * SyncOneBuffer -- process a single buffer during syncing.
- *
- * If skip_recently_used is true, we don't write currently-pinned buffers, nor
- * buffers marked recently used, as these are not replacement candidates.
- *
- * Returns a bitmask containing the following flag bits:
- *	BUF_WRITTEN: we wrote the buffer.
- *	BUF_REUSABLE: buffer is available for replacement, ie, it has
- *		pin count 0 and usage count 0.
- *
- * (BUF_WRITTEN could be set in error if FlushBuffer finds the buffer clean
- * after locking it, but we don't care all that much.)
- */
-static int
-SyncOneBuffer(int buf_id, bool skip_recently_used, WritebackContext *wb_context)
-{
-	BufferDesc *bufHdr = GetBufferDescriptor(buf_id);
-	int			result = 0;
-	uint64		buf_state;
-	BufferTag	tag;
-
-	/* Make sure we can handle the pin */
-	ReservePrivateRefCountEntry();
-	ResourceOwnerEnlarge(CurrentResourceOwner);
-
-	/*
-	 * Check whether buffer needs writing.
-	 *
-	 * We can make this check without taking the buffer content lock so long
-	 * as we mark pages dirty in access methods *before* logging changes with
-	 * XLogInsert(): if someone marks the buffer dirty just after our check we
-	 * don't worry because our checkpoint.redo points before log record for
-	 * upcoming changes and so we are not required to write such dirty buffer.
-	 */
-	buf_state = LockBufHdr(bufHdr);
-
-	if (BUF_STATE_GET_REFCOUNT(buf_state) == 0 &&
-		BUF_STATE_GET_USAGECOUNT(buf_state) == 0)
-	{
-		result |= BUF_REUSABLE;
-	}
-	else if (skip_recently_used)
-	{
-		/* Caller told us not to write recently-used buffers */
-		UnlockBufHdr(bufHdr);
-		return result;
-	}
-
-	if (!(buf_state & BM_VALID) || !(buf_state & BM_DIRTY))
-	{
-		/* It's clean, so nothing to do */
-		UnlockBufHdr(bufHdr);
-		return result;
-	}
-
-	/*
-	 * Pin it, share-exclusive-lock it, write it.  (FlushBuffer will do
-	 * nothing if the buffer is clean by the time we've locked it.)
-	 */
-	PinBuffer_Locked(bufHdr);
-
-	FlushUnlockedBuffer(bufHdr, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL);
-
-	tag = bufHdr->tag;
-
-	UnpinBuffer(bufHdr);
-
-	ScheduleBufferTagsForWriteback(wb_context, tag, 1, IOCONTEXT_NORMAL);
-
-	return result | BUF_WRITTEN;
 }
 
 /*
@@ -6154,7 +6142,7 @@ MarkSharedBufferDirtyHint(Buffer buffer, BufferDesc *bufHdr, uint64 lockstate,
 
 		/*
 		 * We must mark the page dirty before we emit the WAL record, as per
-		 * the usual rules, to ensure that CheckPointBuffers()/SyncOneBuffer()
+		 * the usual rules, to ensure that CheckPointBuffers()/BgBufferSync()
 		 * try to flush the buffer, even if we haven't inserted the WAL record
 		 * yet. As we hold at least a share-exclusive lock, checkpoints will
 		 * wait for this backend to be done with the buffer before continuing.
