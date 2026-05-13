@@ -221,10 +221,10 @@ InitBufferTag(BufferTag *tag, const RelFileLocator *rlocator,
 static inline bool
 BufferTagsEqual(const BufferTag *tag1, const BufferTag *tag2)
 {
-	return (tag1->spcOid == tag2->spcOid) &&
+	return (tag1->blockNum == tag2->blockNum) &&
+		(tag1->spcOid == tag2->spcOid) &&
 		(tag1->dbOid == tag2->dbOid) &&
 		(tag1->relNumber == tag2->relNumber) &&
-		(tag1->blockNum == tag2->blockNum) &&
 		(tag1->forkNum == tag2->forkNum);
 }
 
