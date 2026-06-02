@@ -2642,6 +2642,16 @@ again:
 									  &buf_hdr->tag);
 	}
 
+	/*
+	 * If the buffer has an entry in the buffer mapping table, delete it. This
+	 * can fail because another backend could have pinned or dirtied the
+	 * buffer.
+	 */
+	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr))
+	{
+		UnpinBuffer(buf_hdr);
+		goto again;
+	}
 
 	if (buf_state & BM_VALID)
 	{
@@ -2656,24 +2666,12 @@ again:
 		 * Blocks evicted from buffers already in the strategy ring are
 		 * counted as IOOP_REUSE in the corresponding strategy context.
 		 *
-		 * At this point, we can accurately count evictions and reuses,
-		 * because we have successfully claimed the valid buffer. Previously,
-		 * we may have been forced to release the buffer due to concurrent
-		 * pinners or erroring out.
+		 * Count evictions and reuses only after successfully invalidating the
+		 * victim. Use the state returned by StrategyGetBuffer() since
+		 * invalidation clears BM_VALID.
 		 */
 		pgstat_count_io_op(IOOBJECT_RELATION, io_context,
 						   from_ring ? IOOP_REUSE : IOOP_EVICT, 1, 0);
-	}
-
-	/*
-	 * If the buffer has an entry in the buffer mapping table, delete it. This
-	 * can fail because another backend could have pinned or dirtied the
-	 * buffer.
-	 */
-	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr))
-	{
-		UnpinBuffer(buf_hdr);
-		goto again;
 	}
 
 	/* a final set of sanity checks */
