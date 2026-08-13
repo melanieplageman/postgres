@@ -20,6 +20,7 @@ autovacuum = off
 shared_buffers = 4096
 io_max_combine_limit = 6
 io_combine_limit = 6
+eager_clean_max_batch_size = 16
 bgwriter_lru_maxpages = 0
 ));
 

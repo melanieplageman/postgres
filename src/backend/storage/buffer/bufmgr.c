@@ -242,6 +242,7 @@ int			maintenance_io_concurrency = DEFAULT_MAINTENANCE_IO_CONCURRENCY;
 int			io_combine_limit = DEFAULT_IO_COMBINE_LIMIT;
 int			io_combine_limit_guc = DEFAULT_IO_COMBINE_LIMIT;
 int			io_max_combine_limit = DEFAULT_IO_COMBINE_LIMIT;
+int			eager_clean_max_batch_size = DEFAULT_EAGER_CLEAN_MAX_BATCH_SIZE;
 
 /*
  * GUC variables about triggering kernel writeback for buffers written; OS
@@ -2885,6 +2886,7 @@ MaxWriteBuffers(BufferAccessStrategy strategy)
 static uint32
 CurrentMaxWriteBuffers(uint32 max_batch_size)
 {
+	max_batch_size = Min(max_batch_size, (uint32) eager_clean_max_batch_size);
 	Assert(max_batch_size >= 1);
 
 	/* The required buffer is already pinned. Only neighbors need new pins. */
