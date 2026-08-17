@@ -61,6 +61,8 @@ static BufferStrategyControl *StrategyControl = NULL;
 
 static void StrategyCtlShmemRequest(void *arg);
 static void StrategyCtlShmemInit(void *arg);
+static bool StrategyRejectBuffer(BufferAccessStrategy strategy, Buffer bufnum,
+								 uint64 buf_state);
 
 const ShmemCallbacks StrategyCtlShmemCallbacks = {
 	.request_fn = StrategyCtlShmemRequest,
@@ -592,31 +594,56 @@ TryPinRingBuffer(BufferDesc *buf, uint64 *buf_state)
 	}
 }
 
-/* Return a pinned ring candidate, or InvalidBuffer if the slot is unusable */
+/*
+ * Take a pinned candidate from the ring, or return InvalidBuffer to request
+ * a clock-sweep replacement. In either case leave the current slot empty;
+ * the caller fills it with the buffer it successfully claims.
+ */
 Buffer
 GetBufferFromRing(BufferAccessStrategy strategy, uint64 *victim_state)
 {
-	Buffer		bufnum;
-	BufferDesc *buf;
-
 	Assert(strategy);
-	if (++strategy->current >= strategy->nbuffers)
-		strategy->current = 0;
 
-	bufnum = strategy->buffers[strategy->current];
-	if (bufnum == InvalidBuffer)
-		return InvalidBuffer;
+	/*
+	 * Skip pinned buffers, buffers with a high usage count, and buffers the
+	 * strategy rejects. Each retry clears its slot, so a full pass leads to
+	 * an empty slot.
+	 */
+	for (;;)
+	{
+		BufferDesc *buf;
+		Buffer		bufnum;
+		uint64		buf_state;
 
-	buf = GetBufferDescriptor(bufnum - 1);
-	ReservePrivateRefCountEntry();
-	ResourceOwnerEnlarge(CurrentResourceOwner);
-	if (!TryPinRingBuffer(buf, victim_state))
-		return InvalidBuffer;
+		/* Advance to next ring slot */
+		if (++strategy->current >= strategy->nbuffers)
+			strategy->current = 0;
 
-	return bufnum;
+		bufnum = strategy->buffers[strategy->current];
+		if (bufnum == InvalidBuffer)
+			return InvalidBuffer;
+		strategy->buffers[strategy->current] = InvalidBuffer;
+
+		buf = GetBufferDescriptor(bufnum - 1);
+
+		ReservePrivateRefCountEntry();
+		ResourceOwnerEnlarge(CurrentResourceOwner);
+		if (!TryPinRingBuffer(buf, &buf_state))
+			continue;
+
+		if ((buf_state & BM_DIRTY) &&
+			StrategyRejectBuffer(strategy, bufnum, buf_state))
+		{
+			ReleaseBuffer(bufnum);
+			continue;
+		}
+
+		*victim_state = buf_state;
+		return bufnum;
+	}
 }
 
-/* Store the selected buffer in the current ring slot */
+/* Fill the current slot with the buffer the caller claimed */
 void
 SetCurrentRingBuffer(BufferAccessStrategy strategy, Buffer bufnum)
 {
@@ -667,17 +694,13 @@ IOContextForStrategy(BufferAccessStrategy strategy)
  * buffer rather than flush WAL to reuse this one. Return true to request a
  * new victim, or false to keep this one.
  */
-bool
+static bool
 StrategyRejectBuffer(BufferAccessStrategy strategy, Buffer bufnum, uint64 buf_state)
 {
 	Assert(strategy);
 
 	/* We only do this in bulkread mode */
 	if (strategy->btype != BAS_BULKREAD)
-		return false;
-
-	/* Don't muck with behavior of normal buffer-replacement strategy */
-	if (strategy->buffers[strategy->current] != bufnum)
 		return false;
 
 	/*
@@ -690,14 +713,5 @@ StrategyRejectBuffer(BufferAccessStrategy strategy, Buffer bufnum, uint64 buf_st
 		return false;
 
 	/* Without a content lock the LSN may be wrong, but it's only a hint */
-	if (!XLogNeedsFlush(BufferGetLSNAtomic(bufnum)))
-		return false;
-
-	/*
-	 * Remove the dirty buffer from the ring; necessary to prevent infinite
-	 * loop if all ring members are dirty.
-	 */
-	strategy->buffers[strategy->current] = InvalidBuffer;
-
-	return true;
+	return XLogNeedsFlush(BufferGetLSNAtomic(bufnum));
 }
