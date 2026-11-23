@@ -60,6 +60,8 @@ extern PGDLLIMPORT HotStandbyState standbyState;
 #define InHotStandby (standbyState >= STANDBY_SNAPSHOT_PENDING)
 
 
+extern bool XLogPageRecordedInvalid(RelFileLocator locator, ForkNumber forkno,
+									BlockNumber blkno);
 extern bool XLogHaveInvalidPages(void);
 extern void XLogCheckInvalidPages(void);
 

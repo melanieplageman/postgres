@@ -219,6 +219,16 @@ forget_invalid_pages_db(Oid dbid)
 	}
 }
 
+/* Is there an unresolved invalid reference to this block? */
+bool
+XLogPageRecordedInvalid(RelFileLocator locator, ForkNumber forkno, BlockNumber blkno)
+{
+	xl_invalid_page_key key = {locator, forkno, blkno};
+
+	return invalid_page_tab != NULL &&
+		hash_search(invalid_page_tab, &key, HASH_FIND, NULL) != NULL;
+}
+
 /* Are there any unresolved references to invalid pages? */
 bool
 XLogHaveInvalidPages(void)

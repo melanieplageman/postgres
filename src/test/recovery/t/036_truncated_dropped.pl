@@ -133,4 +133,33 @@ is( $node->safe_psql(
 $node->safe_psql('postgres', 'DROP TABLE truncme');
 
 
+# Test WAL consistency checking when a truncated heap block is reused.
+$node->append_conf(
+	'postgresql.conf', qq[
+# Replay the DELETE against the heap block instead of restoring a full-page image
+full_page_writes = off
+# Keep the re-extended block zero on disk until the crash
+bgwriter_lru_maxpages = 0
+]);
+$node->reload();
+
+is( $node->safe_psql(
+		'postgres', q[
+CREATE TABLE truncme(i int);
+INSERT INTO truncme VALUES (1);
+CHECKPOINT;
+SET wal_consistency_checking = 'heap';
+DELETE FROM truncme;
+VACUUM (TRUNCATE TRUE) truncme;
+SELECT pg_relation_size('truncme');
+]),
+	'0', 'VACUUM truncated the heap to zero blocks');
+
+$node->safe_psql('postgres', 'INSERT INTO truncme VALUES (2)');
+$node->stop('immediate');
+$node->start();
+
+is($node->safe_psql('postgres', 'TABLE truncme'),
+	'2', 'WAL consistency checking skips the uninitialized heap block');
+
 done_testing();

@@ -2529,6 +2529,17 @@ verifyBackupPageConsistency(XLogReaderState *record)
 		page = BufferGetPage(buf);
 
 		/*
+		 * Skip an uninitialized page if redo already recorded an invalid
+		 * reference to it. Otherwise, a failure to initialize the page should
+		 * still be detected by the consistency check.
+		 */
+		if (PageIsNew(page) && XLogPageRecordedInvalid(rlocator, forknum, blkno))
+		{
+			UnlockReleaseBuffer(buf);
+			continue;
+		}
+
+		/*
 		 * Take a copy of the local page where WAL has been applied to have a
 		 * comparison base before masking it...
 		 */
