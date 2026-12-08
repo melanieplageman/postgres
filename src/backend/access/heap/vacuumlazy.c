@@ -635,6 +635,7 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 				new_rel_pages,
 				new_rel_allvisible,
 				new_rel_allfrozen;
+	PgStat_Counter live_tuples = -1;
 	PGRUsage	ru0;
 	TimestampTz starttime = 0;
 	WalUsage	startwalusage = pgWalUsage;
@@ -976,8 +977,10 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 	 * soon in cases where the failsafe prevented significant amounts of heap
 	 * vacuuming.
 	 */
-	pgstat_report_vacuum(rel,
-						 vacrel->new_live_tuples,
+	if (vacrel->new_live_tuples >= 0 &&
+		FLOAT8_FITS_IN_INT64(vacrel->new_live_tuples))
+		live_tuples = (PgStat_Counter) vacrel->new_live_tuples;
+	pgstat_report_vacuum(rel, live_tuples,
 						 vacrel->recently_dead_tuples +
 						 vacrel->missed_dead_tuples,
 						 starttime);
