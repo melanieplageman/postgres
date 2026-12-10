@@ -2,6 +2,7 @@
 
 pg_surgery_sources = files(
   'heap_surgery.c',
+  'page_surgery.c',
 )
 
 if host_system == 'windows'
@@ -18,6 +19,7 @@ contrib_targets += pg_surgery
 
 install_data(
   'pg_surgery--1.0.sql',
+  'pg_surgery--1.0--1.1.sql',
   'pg_surgery.control',
   kwargs: contrib_data_args,
 )
@@ -31,5 +33,8 @@ tests += {
     'sql': [
       'heap_surgery',
     ],
+  },
+  'tap': {
+    'tests': ['t/001_full_page_image.pl'],
   },
 }

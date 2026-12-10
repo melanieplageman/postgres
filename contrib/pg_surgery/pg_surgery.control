@@ -1,5 +1,5 @@
 # pg_surgery extension
 comment = 'extension to perform surgery on a damaged relation'
-default_version = '1.0'
+default_version = '1.1'
 module_pathname = '$libdir/pg_surgery'
 relocatable = true

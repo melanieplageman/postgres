@@ -93,6 +93,25 @@ test=# SELECT ctid FROM t1 WHERE xmin = 2;
    </listitem>
   </varlistentry>
 
+   <varlistentry>
+    <term><function>pg_log_full_page_image(regclass, text, bigint) returns pg_lsn</function></term>
+    <listitem>
+     <para>
+      Writes a full-page image of one existing relation block to WAL and
+      returns the end LSN of the record. The second argument names the fork
+      (for example, <literal>main</literal>, <literal>fsm</literal>, or
+      <literal>vm</literal>); the third is the zero-based block number within
+      that fork. A physical standby replaces its copy of the block when it
+      replays the record. The function does not verify that the primary's
+      contents are correct or wait for the standby to write them to disk.
+     </para>
+     <para>
+      The relation must be WAL-logged and must not be a sequence. The function
+      cannot be called during recovery. By default only superusers can execute
+      it; a user granted execution permission must also own the relation.
+     </para>
+    </listitem>
+   </varlistentry>
   </variablelist>
  </sect2>
 

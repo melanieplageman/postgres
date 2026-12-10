@@ -3,13 +3,16 @@
 MODULE_big = pg_surgery
 OBJS = \
 	$(WIN32RES) \
-	heap_surgery.o
+	heap_surgery.o \
+	page_surgery.o
 
 EXTENSION = pg_surgery
-DATA = pg_surgery--1.0.sql
+DATA = pg_surgery--1.0.sql pg_surgery--1.0--1.1.sql
 PGFILEDESC = "pg_surgery - perform surgery on a damaged relation"
 
 REGRESS = heap_surgery
+TAP_TESTS = 1
+EXTRA_INSTALL = contrib/pageinspect
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config
