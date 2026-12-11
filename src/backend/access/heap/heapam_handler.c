@@ -2562,6 +2562,7 @@ BitmapHeapScanNextBlock(TableScanDesc scan,
 	 * Prune and repair fragmentation for the whole page, if possible.
 	 */
 	heap_page_prune_opt(scan->rs_rd, buffer, &hscan->rs_vmbuffer,
+						&hscan->rs_fsmbuffer,
 						scan->rs_flags & SO_HINT_REL_READ_ONLY);
 
 	/*

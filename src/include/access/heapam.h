@@ -99,6 +99,7 @@ typedef struct HeapScanDescData
 
 	/* Current heap block's corresponding page in the visibility map */
 	Buffer		rs_vmbuffer;
+	Buffer		rs_fsmbuffer;	/* on-access FSM leaf */
 
 	/* these fields only used in page-at-a-time mode and for bitmap scans */
 	uint32		rs_cindex;		/* current tuple's index in vistuples */
@@ -128,6 +129,7 @@ typedef struct IndexScanHeapData
 	BlockNumber xs_blk;
 
 	Buffer		xs_vmbuffer;	/* visibility map buffer */
+	Buffer		xs_fsmbuffer;	/* on-access FSM leaf */
 
 	bool		xs_readonly;	/* scan is read-only? */
 
@@ -443,7 +445,8 @@ extern bool heap_hot_search_buffer(ItemPointer tid, Relation relation,
 
 /* in heap/pruneheap.c */
 extern void heap_page_prune_opt(Relation relation, Buffer buffer,
-								Buffer *vmbuffer, bool rel_read_only);
+								Buffer *vmbuffer, Buffer *fsmbuffer,
+								bool rel_read_only);
 extern void heap_page_prune_and_freeze(PruneFreezeParams *params,
 									   PruneFreezeResult *presult,
 									   OffsetNumber *off_loc,

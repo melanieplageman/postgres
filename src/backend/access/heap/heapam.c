@@ -707,6 +707,7 @@ heap_prepare_pagescan(TableScanDesc sscan)
 	 * Prune and repair fragmentation for the whole page, if possible.
 	 */
 	heap_page_prune_opt(scan->rs_base.rs_rd, buffer, &scan->rs_vmbuffer,
+						&scan->rs_fsmbuffer,
 						sscan->rs_flags & SO_HINT_REL_READ_ONLY);
 
 	/*
@@ -1347,6 +1348,7 @@ heap_beginscan(Relation relation, Snapshot snapshot,
 	initscan(scan, key, false);
 
 	scan->rs_vmbuffer = InvalidBuffer;
+	scan->rs_fsmbuffer = InvalidBuffer;
 
 	return (TableScanDesc) scan;
 }
@@ -1390,6 +1392,11 @@ heap_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 		ReleaseBuffer(scan->rs_vmbuffer);
 		scan->rs_vmbuffer = InvalidBuffer;
 	}
+	if (BufferIsValid(scan->rs_fsmbuffer))
+	{
+		ReleaseBuffer(scan->rs_fsmbuffer);
+		scan->rs_fsmbuffer = InvalidBuffer;
+	}
 
 	/*
 	 * SO_TYPE_BITMAPSCAN would be cleaned up here, but it does not hold any
@@ -1417,6 +1424,8 @@ heap_endscan(TableScanDesc sscan)
 
 	if (BufferIsValid(scan->rs_vmbuffer))
 		ReleaseBuffer(scan->rs_vmbuffer);
+	if (BufferIsValid(scan->rs_fsmbuffer))
+		ReleaseBuffer(scan->rs_fsmbuffer);
 
 	/*
 	 * Must free the read stream before freeing the BufferAccessStrategy.
