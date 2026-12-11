@@ -15,6 +15,7 @@
 #define FREESPACE_H_
 
 #include "storage/block.h"
+#include "storage/buf.h"
 #include "storage/relfilelocator.h"
 #include "utils/relcache.h"
 
@@ -27,6 +28,8 @@ extern BlockNumber RecordAndGetPageWithFreeSpace(Relation rel,
 												 Size spaceNeeded);
 extern void RecordPageWithFreeSpace(Relation rel, BlockNumber heapBlk,
 									Size spaceAvail);
+extern void FreeSpaceMapPin(Relation rel, BlockNumber heapBlk, Buffer *buf);
+extern void RecordPageWithFreeSpaceHint(Buffer buf, BlockNumber heapBlk, Size avail);
 extern void XLogRecordPageWithFreeSpace(RelFileLocator rlocator, BlockNumber heapBlk,
 										Size spaceAvail);
 
