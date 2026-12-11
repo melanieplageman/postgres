@@ -1,9 +1,8 @@
 
 # Copyright (c) 2021-2026, PostgreSQL Global Development Group
 
-# Test FSM-driven INSERT just after truncation clears FSM slots indicating
-# free space in removed blocks.
-# The FSM mustn't return a page that doesn't exist (anymore).
+# Test replay of FSM leaf updates and verify that an INSERT after truncation
+# and promotion does not try to use a removed heap block.
 use strict;
 use warnings FATAL => 'all';
 
@@ -19,17 +18,113 @@ $node_primary->append_conf(
 wal_log_hints = on
 max_prepared_transactions = 5
 autovacuum = off
+wal_consistency_checking = 'heap2'
 });
 
 # Create a primary node and its standby, initializing both with some data
 # at the same time.
 $node_primary->start;
+$node_primary->safe_psql('postgres', q{
+CREATE EXTENSION pg_freespacemap;
+CREATE EXTENSION pg_visibility;
+CREATE EXTENSION pg_walinspect;
+CREATE TABLE flush_barrier (id integer);
+CREATE TABLE fsm_test (id integer PRIMARY KEY, payload text);
+INSERT INTO fsm_test SELECT i, repeat('x', 200) FROM generate_series(1, 2000) i;
+VACUUM fsm_test;
+});
 
 $node_primary->backup('primary_backup');
 my $node_standby = PostgreSQL::Test::Cluster->new('standby');
 $node_standby->init_from_backup($node_primary, 'primary_backup',
 	has_streaming => 1);
 $node_standby->start;
+
+# Uncommitted inserts keep this page from becoming all-visible or needing
+# pruning or freezing. VACUUM should log just the changed FSM slot.
+$node_primary->safe_psql('postgres', 'CREATE TABLE fsm_only (payload text); CHECKPOINT');
+my $writer = $node_primary->background_psql('postgres');
+$writer->query_safe('BEGIN');
+for my $pass (1 .. 3)
+{
+	$writer->query_safe(q{INSERT INTO fsm_only VALUES
+		(repeat('x', current_setting('block_size')::int / 32))})
+	  if $pass < 3;
+	my $before = $node_primary->lsn('insert');
+	$node_primary->safe_psql('postgres', 'VACUUM fsm_only');
+	$node_primary->safe_psql('postgres', 'INSERT INTO flush_barrier VALUES (1)');
+	my $after = $node_primary->lsn('flush');
+	my $blocks = $node_primary->safe_psql('postgres', qq{
+		SELECT block_id, relforknumber, block_fpi_length > 0, block_data_length
+		FROM pg_get_wal_block_info('$before', '$after', false)
+		WHERE relfilenode = pg_relation_filenode('fsm_only')
+			AND record_type = 'PRUNE_VACUUM_SCAN'
+	});
+	my @expected = ('2|1|t|0', '2|1|f|2', '');
+	is($blocks, $expected[$pass - 1], "block references for FSM-only VACUUM pass $pass");
+	$node_primary->wait_for_catchup($node_standby);
+	my $query = "SELECT pg_freespace('fsm_only', 0)";
+	is($node_standby->safe_psql('postgres', $query), $node_primary->safe_psql('postgres', $query),
+		"FSM-only VACUUM pass $pass replays the primary's category");
+}
+$writer->query_safe('COMMIT');
+$writer->quit;
+
+# With index cleanup enabled, VACUUM should defer the leaf until the second
+# heap pass. With it disabled, VACUUM should log it on the first pass, even
+# though the remaining dead items prevent setting the VM.
+for my $cleanup (qw(on off))
+{
+	my $predicate = $cleanup eq 'on' ? 'id % 2 = 1' : 'id % 4 = 0';
+	$node_primary->safe_psql('postgres', "DELETE FROM fsm_test WHERE $predicate; CHECKPOINT");
+	my $start = $node_primary->lsn('flush');
+	$node_primary->safe_psql('postgres', "VACUUM (INDEX_CLEANUP $cleanup) fsm_test");
+	# VACUUM need not commit synchronously. Flush its last record before
+	# passing the range to pg_walinspect.
+	$node_primary->safe_psql('postgres', 'INSERT INTO flush_barrier VALUES (1)');
+	my $end = $node_primary->lsn('flush');
+	my $record = $cleanup eq 'on' ? 'PRUNE_VACUUM_CLEANUP' : 'PRUNE_VACUUM_SCAN';
+	my $has_vm = $cleanup eq 'on' ? 't' : 'f';
+
+	# The first update to the FSM leaf after the checkpoint needs an FPI.
+	# Subsequent updates to other slots on that leaf need only a two-byte count.
+	is($node_primary->safe_psql('postgres', qq{
+		WITH blocks AS (
+			SELECT * FROM pg_get_wal_block_info('$start', '$end', false)
+			WHERE relfilenode = pg_relation_filenode('fsm_test')
+		), leaves AS (
+			SELECT * FROM blocks WHERE block_id = 2 AND relforknumber = 1
+		)
+		SELECT bool_and(record_type = '$record'),
+			bool_or(block_fpi_length > 0), bool_or(block_data_length = 2),
+			bool_and(EXISTS (SELECT FROM blocks b WHERE b.start_lsn = l.start_lsn
+				AND b.block_id = 1 AND b.relforknumber = 2) = '$has_vm'::boolean)
+		FROM leaves l
+	}), 't|t|t|t', "FSM block images and deltas with index cleanup $cleanup");
+
+	$node_primary->wait_for_catchup($node_standby);
+	my $map = q{SELECT blkno, avail FROM pg_freespace('fsm_test') ORDER BY blkno};
+	is($node_standby->safe_psql('postgres', $map), $node_primary->safe_psql('postgres', $map),
+		"standby FSM matches the primary with index cleanup $cleanup");
+}
+
+# Rebuilding the VM without changing heap free space must not log the leaf.
+$node_primary->safe_psql('postgres', q{
+VACUUM (FREEZE, INDEX_CLEANUP ON) fsm_test;
+SELECT pg_truncate_visibility_map('fsm_test');
+});
+my $start = $node_primary->lsn('flush');
+$node_primary->safe_psql('postgres', 'VACUUM fsm_test');
+$node_primary->safe_psql('postgres', 'INSERT INTO flush_barrier VALUES (1)');
+my $end = $node_primary->lsn('flush');
+is($node_primary->safe_psql('postgres', qq{
+	SELECT bool_or(relforknumber = 2), bool_or(relforknumber = 1)
+	FROM pg_get_wal_block_info('$start', '$end', false)
+	WHERE record_type = 'PRUNE_VACUUM_SCAN'
+		AND relfilenode = pg_relation_filenode('fsm_test')
+}), 't|f', 'setting the VM omits an unchanged FSM leaf');
+
+# Exercise FSM-driven insertion after truncation and promotion.
 
 $node_primary->psql(
 	'postgres', qq{
