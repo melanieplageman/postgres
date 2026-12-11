@@ -193,14 +193,43 @@ RecordAndGetPageWithFreeSpace(Relation rel, BlockNumber oldPage,
 void
 RecordPageWithFreeSpace(Relation rel, BlockNumber heapBlk, Size spaceAvail)
 {
-	int			new_cat = fsm_space_avail_to_cat(spaceAvail);
-	FSMAddress	addr;
+	Buffer		buf = InvalidBuffer;
+
+	FreeSpaceMapPin(rel, heapBlk, &buf);
+	RecordPageWithFreeSpaceHint(buf, heapBlk, spaceAvail);
+	ReleaseBuffer(buf);
+}
+
+/* Reuse the caller's pin while visiting heap blocks covered by one leaf */
+void
+FreeSpaceMapPin(Relation rel, BlockNumber heapBlk, Buffer *buf)
+{
 	uint16		slot;
+	FSMAddress	addr = fsm_get_location(heapBlk, &slot);
 
-	/* Get the location of the FSM byte representing the heap block */
-	addr = fsm_get_location(heapBlk, &slot);
+	if (BufferIsValid(*buf))
+	{
+		if (BufferGetBlockNumber(*buf) == fsm_logical_to_physical(addr))
+			return;
+		ReleaseBuffer(*buf);
+	}
+	*buf = fsm_readbuf(rel, addr, true);
+}
 
-	fsm_set_and_search(rel, addr, slot, new_cat, 0);
+/* Update a pinned leaf when there is no WAL record for the operation */
+void
+RecordPageWithFreeSpaceHint(Buffer buf, BlockNumber heapBlk, Size avail)
+{
+	uint16		slot;
+	FSMAddress	addr PG_USED_FOR_ASSERTS_ONLY =
+		fsm_get_location(heapBlk, &slot);
+
+	Assert(BufferGetBlockNumber(buf) == fsm_logical_to_physical(addr));
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	if (fsm_set_avail(BufferGetPage(buf), slot,
+					  fsm_space_avail_to_cat(avail)))
+		MarkBufferDirtyHint(buf, false);
+	LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 }
 
 /*
