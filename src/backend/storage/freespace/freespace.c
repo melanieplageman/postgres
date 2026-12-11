@@ -106,7 +106,7 @@ static uint8 fsm_space_needed_to_cat(Size needed);
 static Size fsm_space_cat_to_avail(uint8 cat);
 
 /* workhorse functions for various operations */
-static int	fsm_set_and_search(Relation rel, FSMAddress addr, uint16 slot,
+static int	fsm_set_and_search(Buffer buf, FSMAddress addr, uint16 slot,
 							   uint8 newValue, uint8 minValue);
 static BlockNumber fsm_search(Relation rel, uint8 min_cat);
 static uint8 fsm_vacuum_page(Relation rel, FSMAddress addr,
@@ -154,16 +154,30 @@ BlockNumber
 RecordAndGetPageWithFreeSpace(Relation rel, BlockNumber oldPage,
 							  Size oldSpaceAvail, Size spaceNeeded)
 {
+	return FreeSpaceMapRecordAndSearch(rel, oldPage, oldSpaceAvail, spaceNeeded, NULL);
+}
+
+/* Optionally retain the old page's FSM leaf pin for the caller's next update */
+BlockNumber
+FreeSpaceMapRecordAndSearch(Relation rel, BlockNumber oldPage,
+							Size oldSpaceAvail, Size spaceNeeded, Buffer *fsmbuffer)
+{
 	int			old_cat = fsm_space_avail_to_cat(oldSpaceAvail);
 	int			search_cat = fsm_space_needed_to_cat(spaceNeeded);
 	FSMAddress	addr;
 	uint16		slot;
 	int			search_slot;
+	Buffer		local_fsm = InvalidBuffer;
 
 	/* Get the location of the FSM byte representing the heap block */
 	addr = fsm_get_location(oldPage, &slot);
 
-	search_slot = fsm_set_and_search(rel, addr, slot, old_cat, search_cat);
+	if (fsmbuffer == NULL)
+		fsmbuffer = &local_fsm;
+	FreeSpaceMapPin(rel, oldPage, fsmbuffer);
+	search_slot = fsm_set_and_search(*fsmbuffer, addr, slot, old_cat, search_cat);
+	if (BufferIsValid(local_fsm))
+		ReleaseBuffer(local_fsm);
 
 	/*
 	 * If fsm_set_and_search found a suitable new block, return that.
@@ -688,14 +702,12 @@ fsm_extend(Relation rel, BlockNumber fsm_nblocks)
  * returned, -1 otherwise.
  */
 static int
-fsm_set_and_search(Relation rel, FSMAddress addr, uint16 slot,
+fsm_set_and_search(Buffer buf, FSMAddress addr, uint16 slot,
 				   uint8 newValue, uint8 minValue)
 {
-	Buffer		buf;
 	Page		page;
 	int			newslot = -1;
 
-	buf = fsm_readbuf(rel, addr, true);
 	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 
 	page = BufferGetPage(buf);
@@ -711,7 +723,7 @@ fsm_set_and_search(Relation rel, FSMAddress addr, uint16 slot,
 								   true);
 	}
 
-	UnlockReleaseBuffer(buf);
+	LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 
 	return newslot;
 }
@@ -821,7 +833,9 @@ fsm_search(Relation rel, uint8 min_cat)
 			 * rarely, and will be fixed by the next vacuum.
 			 */
 			parent = fsm_get_parent(addr, &parentslot);
-			fsm_set_and_search(rel, parent, parentslot, max_avail, 0);
+			buf = fsm_readbuf(rel, parent, true);
+			fsm_set_and_search(buf, parent, parentslot, max_avail, 0);
+			ReleaseBuffer(buf);
 
 			/*
 			 * If the upper pages are badly out of date, we might need to loop

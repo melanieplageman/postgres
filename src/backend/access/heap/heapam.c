@@ -1965,6 +1965,7 @@ GetBulkInsertState(void)
 	bistate = (BulkInsertState) palloc_object(BulkInsertStateData);
 	bistate->strategy = GetAccessStrategy(BAS_BULKWRITE);
 	bistate->current_buf = InvalidBuffer;
+	bistate->fsmbuffer = InvalidBuffer;
 	bistate->next_free = InvalidBlockNumber;
 	bistate->last_free = InvalidBlockNumber;
 	bistate->already_extended_by = 0;
@@ -1977,14 +1978,13 @@ GetBulkInsertState(void)
 void
 FreeBulkInsertState(BulkInsertState bistate)
 {
-	if (bistate->current_buf != InvalidBuffer)
-		ReleaseBuffer(bistate->current_buf);
+	ReleaseBulkInsertStatePin(bistate);
 	FreeAccessStrategy(bistate->strategy);
 	pfree(bistate);
 }
 
 /*
- * ReleaseBulkInsertStatePin - release a buffer currently held in bistate
+ * ReleaseBulkInsertStatePin - release the heap and FSM pins held in bistate
  */
 void
 ReleaseBulkInsertStatePin(BulkInsertState bistate)
@@ -1992,6 +1992,12 @@ ReleaseBulkInsertStatePin(BulkInsertState bistate)
 	if (bistate->current_buf != InvalidBuffer)
 		ReleaseBuffer(bistate->current_buf);
 	bistate->current_buf = InvalidBuffer;
+
+	if (BufferIsValid(bistate->fsmbuffer))
+	{
+		ReleaseBuffer(bistate->fsmbuffer);
+		bistate->fsmbuffer = InvalidBuffer;
+	}
 
 	/*
 	 * Despite the name, we also reset bulk relation extension state.

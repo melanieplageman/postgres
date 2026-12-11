@@ -241,6 +241,8 @@ RelationAddBlocks(Relation relation, BulkInsertState bistate,
 {
 #define MAX_BUFFERS_TO_EXTEND_BY 64
 	Buffer		victim_buffers[MAX_BUFFERS_TO_EXTEND_BY];
+	Buffer		local_fsm = InvalidBuffer;
+	Buffer	   *fsmbuffer = bistate ? &bistate->fsmbuffer : &local_fsm;
 	BlockNumber first_block = InvalidBlockNumber;
 	BlockNumber last_block = InvalidBlockNumber;
 	uint32		extend_by_pages;
@@ -396,9 +398,12 @@ RelationAddBlocks(Relation relation, BulkInsertState bistate,
 			Size		freespace = BufferGetPageSize(victim_buffers[i]) -
 				SizeOfPageHeaderData;
 
-			RecordPageWithFreeSpace(relation, curBlock, freespace);
+			FreeSpaceMapPin(relation, curBlock, fsmbuffer);
+			RecordPageWithFreeSpaceHint(*fsmbuffer, curBlock, freespace);
 		}
 	}
+	if (BufferIsValid(local_fsm))
+		ReleaseBuffer(local_fsm);
 
 	if (use_fsm && not_in_fsm_pages < extend_by_pages)
 	{
@@ -736,7 +741,10 @@ loop:
 			 * last page, somebody might insert narrower tuples later.
 			 */
 			if (use_fsm)
-				RecordPageWithFreeSpace(relation, targetBlock, pageFreeSpace);
+			{
+				FreeSpaceMapPin(relation, targetBlock, &bistate->fsmbuffer);
+				RecordPageWithFreeSpaceHint(bistate->fsmbuffer, targetBlock, pageFreeSpace);
+			}
 
 			targetBlock = bistate->next_free;
 			if (bistate->next_free >= bistate->last_free)
@@ -758,10 +766,9 @@ loop:
 			 * Update FSM as to condition of this page, and ask for another
 			 * page to try.
 			 */
-			targetBlock = RecordAndGetPageWithFreeSpace(relation,
-														targetBlock,
-														pageFreeSpace,
-														targetFreeSpace);
+			targetBlock = FreeSpaceMapRecordAndSearch(relation, targetBlock,
+													 pageFreeSpace, targetFreeSpace,
+													 bistate ? &bistate->fsmbuffer : NULL);
 		}
 	}
 

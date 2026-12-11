@@ -22,6 +22,9 @@
 /* prototypes for public functions in freespace.c */
 extern Size GetRecordedFreeSpace(Relation rel, BlockNumber heapBlk);
 extern BlockNumber GetPageWithFreeSpace(Relation rel, Size spaceNeeded);
+extern BlockNumber FreeSpaceMapRecordAndSearch(Relation rel, BlockNumber oldPage,
+											   Size oldSpaceAvail, Size spaceNeeded,
+											   Buffer *fsmbuffer);
 extern BlockNumber RecordAndGetPageWithFreeSpace(Relation rel,
 												 BlockNumber oldPage,
 												 Size oldSpaceAvail,

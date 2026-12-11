@@ -30,6 +30,7 @@ typedef struct BulkInsertStateData
 {
 	BufferAccessStrategy strategy;	/* our BULKWRITE strategy object */
 	Buffer		current_buf;	/* current insertion target page */
+	Buffer		fsmbuffer;		/* pinned FSM leaf for the current relation */
 
 	/*
 	 * State for bulk extensions.
