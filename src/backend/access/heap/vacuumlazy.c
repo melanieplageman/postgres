@@ -433,7 +433,8 @@ static BlockNumber heap_vac_scan_next_block(ReadStream *stream,
 static void find_next_unskippable_block(LVRelState *vacrel, bool *skipsallvis);
 static bool lazy_scan_new_or_empty(LVRelState *vacrel, Buffer buf,
 								   BlockNumber blkno, Page page,
-								   bool sharelock, Buffer vmbuffer);
+								   bool sharelock, Buffer vmbuffer,
+								   Buffer fsmbuffer);
 static int	lazy_scan_prune(LVRelState *vacrel, Buffer buf,
 							BlockNumber blkno, Page page,
 							Buffer vmbuffer, Buffer fsmbuffer,
@@ -1442,7 +1443,7 @@ lazy_scan_heap(LVRelState *vacrel)
 
 		/* Check for new or empty pages before lazy_scan_[no]prune call */
 		if (lazy_scan_new_or_empty(vacrel, buf, blkno, page, !got_cleanup_lock,
-								   vmbuffer))
+								   vmbuffer, fsmbuffer))
 		{
 			/* Processed as new/empty page (lock and pin released) */
 			continue;
@@ -1862,7 +1863,8 @@ find_next_unskippable_block(LVRelState *vacrel, bool *skipsallvis)
  */
 static bool
 lazy_scan_new_or_empty(LVRelState *vacrel, Buffer buf, BlockNumber blkno,
-					   Page page, bool sharelock, Buffer vmbuffer)
+					   Page page, bool sharelock, Buffer vmbuffer,
+					   Buffer fsmbuffer)
 {
 	Size		freespace;
 
@@ -1930,8 +1932,11 @@ lazy_scan_new_or_empty(LVRelState *vacrel, Buffer buf, BlockNumber blkno,
 		 */
 		if (!PageIsAllVisible(page))
 		{
-			/* Lock vmbuffer before entering critical section */
+			uint16		space_avail;
+			bool		fsm_changed;
+
 			LockBuffer(vmbuffer, BUFFER_LOCK_EXCLUSIVE);
+			LockBuffer(fsmbuffer, BUFFER_LOCK_EXCLUSIVE);
 
 			START_CRIT_SECTION();
 
@@ -1945,17 +1950,21 @@ lazy_scan_new_or_empty(LVRelState *vacrel, Buffer buf, BlockNumber blkno,
 									 VISIBILITYMAP_ALL_VISIBLE |
 									 VISIBILITYMAP_ALL_FROZEN,
 									 vacrel->rel->rd_locator);
+			space_avail = PageGetHeapFreeSpace(page);
+			fsm_changed = FreeSpaceMapUpdate(blkno, space_avail,
+											 fsmbuffer);
 
 			/*
 			 * Emit WAL for setting PD_ALL_VISIBLE on the heap page and
-			 * setting the VM.
+			 * setting the VM, including the FSM leaf if it changed.
 			 */
 			if (RelationNeedsWAL(vacrel->rel))
 				log_heap_prune_and_freeze(vacrel->rel, buf,
 										  vmbuffer,
 										  VISIBILITYMAP_ALL_VISIBLE |
 										  VISIBILITYMAP_ALL_FROZEN,
-										  InvalidBuffer, 0,
+										  fsm_changed ? fsmbuffer :
+										  InvalidBuffer, space_avail,
 										  InvalidTransactionId, /* conflict xid */
 										  false,	/* cleanup lock */
 										  PRUNE_VACUUM_SCAN,	/* reason */
@@ -1966,16 +1975,18 @@ lazy_scan_new_or_empty(LVRelState *vacrel, Buffer buf, BlockNumber blkno,
 
 			END_CRIT_SECTION();
 
+			LockBuffer(fsmbuffer, BUFFER_LOCK_UNLOCK);
 			LockBuffer(vmbuffer, BUFFER_LOCK_UNLOCK);
 
 			/* Count the newly all-frozen pages for logging */
 			vacrel->new_all_visible_pages++;
 			vacrel->new_all_visible_all_frozen_pages++;
 		}
+		else
+			RecordPageWithFreeSpaceHint(fsmbuffer, blkno,
+										PageGetHeapFreeSpace(page));
 
-		freespace = PageGetHeapFreeSpace(page);
 		UnlockReleaseBuffer(buf);
-		RecordPageWithFreeSpace(vacrel->rel, blkno, freespace);
 		return true;
 	}
 
