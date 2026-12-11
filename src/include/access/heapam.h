@@ -273,7 +273,7 @@ typedef struct PruneFreezeParams
 	 * and set the VM after pruning if the page is all-visible/all-frozen.
 	 */
 	Buffer		vmbuffer;
-	/* Pinned FSM leaf for VACUUM, otherwise InvalidBuffer */
+	/* On access, pass only a matching leaf already held by the scan */
 	Buffer		fsmbuffer;
 
 	/*
@@ -290,9 +290,10 @@ typedef struct PruneFreezeParams
 	 *
 	 * HEAP_PAGE_PRUNE_FREEZE indicates that we will also freeze tuples.
 	 *
-	 * HEAP_PAGE_PRUNE_SET_FSM requests an FSM update on this visit. VACUUM
-	 * sets it when there will be no second pass; otherwise it still updates
-	 * pages with no remaining LP_DEAD items, since it won't revisit them.
+	 * HEAP_PAGE_PRUNE_SET_FSM requests an FSM update on this visit. On access
+	 * this applies only when setting the VM. VACUUM sets it when there will
+	 * be no second pass; otherwise it still updates pages with no remaining
+	 * LP_DEAD items, since it won't revisit those pages.
 	 */
 	int			options;
 

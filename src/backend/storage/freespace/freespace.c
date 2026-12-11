@@ -200,19 +200,29 @@ RecordPageWithFreeSpace(Relation rel, BlockNumber heapBlk, Size spaceAvail)
 	ReleaseBuffer(buf);
 }
 
+/* Does the caller already have the leaf for this heap block pinned? */
+bool
+FreeSpaceMapPinOk(BlockNumber heapBlk, Buffer buf)
+{
+	uint16		slot;
+	FSMAddress	addr = fsm_get_location(heapBlk, &slot);
+
+	return BufferIsValid(buf) &&
+		BufferGetBlockNumber(buf) == fsm_logical_to_physical(addr);
+}
+
 /* Reuse the caller's pin while visiting heap blocks covered by one leaf */
 void
 FreeSpaceMapPin(Relation rel, BlockNumber heapBlk, Buffer *buf)
 {
 	uint16		slot;
-	FSMAddress	addr = fsm_get_location(heapBlk, &slot);
+	FSMAddress	addr;
 
+	if (FreeSpaceMapPinOk(heapBlk, *buf))
+		return;
 	if (BufferIsValid(*buf))
-	{
-		if (BufferGetBlockNumber(*buf) == fsm_logical_to_physical(addr))
-			return;
 		ReleaseBuffer(*buf);
-	}
+	addr = fsm_get_location(heapBlk, &slot);
 	*buf = fsm_readbuf(rel, addr, true);
 }
 
