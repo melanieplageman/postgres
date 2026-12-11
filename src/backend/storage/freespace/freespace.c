@@ -218,16 +218,69 @@ RecordPageWithFreeSpace(Relation rel, BlockNumber heapBlk, Size spaceAvail)
 void
 FreeSpaceMapPin(Relation rel, BlockNumber heapBlk, Buffer *buf)
 {
+	FreeSpaceMapPinExtended(rel, heapBlk, buf, true);
+}
+
+bool
+FreeSpaceMapPinOk(BlockNumber heapBlk, Buffer buf)
+{
 	uint16		slot;
 	FSMAddress	addr = fsm_get_location(heapBlk, &slot);
 
+	return BufferIsValid(buf) &&
+		BufferGetBlockNumber(buf) == fsm_logical_to_physical(addr);
+}
+
+/* A missing leaf cannot overestimate free space. Only create it if needed */
+void
+FreeSpaceMapPinExtended(Relation rel, BlockNumber heapBlk, Buffer *buf, bool extend)
+{
+	uint16		slot;
+	FSMAddress	addr;
+
+	if (FreeSpaceMapPinOk(heapBlk, *buf))
+		return;
 	if (BufferIsValid(*buf))
-	{
-		if (BufferGetBlockNumber(*buf) == fsm_logical_to_physical(addr))
-			return;
 		ReleaseBuffer(*buf);
+	addr = fsm_get_location(heapBlk, &slot);
+	*buf = fsm_readbuf(rel, addr, extend);
+}
+
+/*
+ * Lower an overestimate when an insertion leaves less than 20% free. For a
+ * newly all-frozen page record the actual category in either direction,
+ * since VACUUM may skip it. On success leave the changed leaf locked for
+ * the caller to WAL-log. All potentially blocking I/O to pin it was done
+ * before locking the heap.
+ */
+bool
+FreeSpaceMapUpdateAfterInsert(Buffer buf, BlockNumber heapBlk, Size avail,
+							  bool all_frozen)
+{
+	uint16		slot;
+	Page		page;
+	uint8		old;
+	uint8		category;
+
+	if (!BufferIsValid(buf) || (!all_frozen && avail >= BLCKSZ / 5))
+		return false;
+	Assert(FreeSpaceMapPinOk(heapBlk, buf));
+	(void) fsm_get_location(heapBlk, &slot);
+	page = BufferGetPage(buf);
+	category = fsm_space_avail_to_cat(avail);
+	old = fsm_get_avail(page, slot);
+	if (old == category || (!all_frozen && old < category))
+		return false;
+
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	if ((all_frozen || fsm_get_avail(page, slot) > category) &&
+		fsm_set_avail(page, slot, category))
+	{
+		MarkBufferDirty(buf);
+		return true;
 	}
-	*buf = fsm_readbuf(rel, addr, true);
+	LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+	return false;
 }
 
 /* Set a slot in a pinned, exclusively locked FSM leaf */
@@ -260,39 +313,6 @@ RecordPageWithFreeSpaceHint(Buffer buf, BlockNumber heapBlk, Size avail)
 	if (fsm_set_space(heapBlk, avail, buf))
 		MarkBufferDirtyHint(buf, false);
 	LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-}
-
-/*
- * XLogRecordPageWithFreeSpace - like RecordPageWithFreeSpace, for use in
- *		WAL replay
- */
-void
-XLogRecordPageWithFreeSpace(RelFileLocator rlocator, BlockNumber heapBlk,
-							Size spaceAvail)
-{
-	int			new_cat = fsm_space_avail_to_cat(spaceAvail);
-	FSMAddress	addr;
-	uint16		slot;
-	BlockNumber blkno;
-	Buffer		buf;
-	Page		page;
-
-	/* Get the location of the FSM byte representing the heap block */
-	addr = fsm_get_location(heapBlk, &slot);
-	blkno = fsm_logical_to_physical(addr);
-
-	/* If the page doesn't exist already, extend */
-	buf = XLogReadBufferExtended(rlocator, FSM_FORKNUM, blkno,
-								 RBM_ZERO_ON_ERROR, InvalidBuffer);
-	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
-
-	page = BufferGetPage(buf);
-	if (PageIsNew(page))
-		PageInit(page, BLCKSZ, 0);
-
-	if (fsm_set_avail(page, slot, new_cat))
-		MarkBufferDirtyHint(buf, false);
-	UnlockReleaseBuffer(buf);
 }
 
 /*

@@ -164,6 +164,7 @@ typedef struct xl_heap_header
 /* This is what we need to know about insert */
 #define HEAP_INSERT_BLKREF_HEAP		0
 #define HEAP_INSERT_BLKREF_VM		1
+#define HEAP_INSERT_BLKREF_FSM		2
 
 typedef struct xl_heap_insert
 {
@@ -184,6 +185,7 @@ typedef struct xl_heap_insert
  */
 #define HEAP_MULTI_INSERT_BLKREF_HEAP	0
 #define HEAP_MULTI_INSERT_BLKREF_VM		1
+#define HEAP_MULTI_INSERT_BLKREF_FSM	2
 
 /*
  * In HEAP_MULTI_INSERT_BLKREF_HEAP's data portion, there is an
@@ -238,11 +240,16 @@ typedef struct xl_multi_insert_tuple
  * page's VM bits were actually cleared. Also only registered when the old heap
  * page's VM bits are on a different VM page than the new heap page's or they
  * are on the same VM page and only the old block's VM bits are cleared.
+ *
+ * HEAP_UPDATE_BLKREF_FSM_NEW: changed FSM leaf for the new tuple's page.
+ * As for insert, multi-insert and prune records, the block data consists
+ * of the new uint16 free-space byte count. Never present for HOT updates.
  */
 #define HEAP_UPDATE_BLKREF_HEAP_NEW	0
 #define HEAP_UPDATE_BLKREF_HEAP_OLD	1
 #define HEAP_UPDATE_BLKREF_VM_NEW	2
 #define HEAP_UPDATE_BLKREF_VM_OLD	3
+#define HEAP_UPDATE_BLKREF_FSM_NEW	4
 
 typedef struct xl_heap_update
 {

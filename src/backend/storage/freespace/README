@@ -168,9 +168,10 @@ some risk of that type than to pay the overhead of exclusive locking.
 Recovery
 --------
 
-Heap prune records can include a bottom-level FSM block and the new
-free space in bytes for the heap block. Redo updates the leaf independently
-of the heap and VM. Other FSM updates, including propagation to upper
+Heap prune, insert, multi-insert, and non-HOT update records can include a
+bottom-level FSM block and the free space in bytes for the heap block.
+Redo updates the leaf independently of the heap and VM, and only if the
+record includes that leaf. Other FSM updates, including propagation to upper
 pages, remain hints. We rely on self-correcting measures to repair possible
 corruption.
 

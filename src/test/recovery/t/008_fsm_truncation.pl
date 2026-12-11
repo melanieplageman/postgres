@@ -18,7 +18,7 @@ $node_primary->append_conf(
 wal_log_hints = on
 max_prepared_transactions = 5
 autovacuum = off
-wal_consistency_checking = 'heap2'
+wal_consistency_checking = 'heap,heap2'
 });
 
 # Create a primary node and its standby, initializing both with some data
@@ -123,6 +123,73 @@ is($node_primary->safe_psql('postgres', qq{
 	WHERE record_type = 'PRUNE_VACUUM_SCAN'
 		AND relfilenode = pg_relation_filenode('fsm_test')
 }), 't|f', 'setting the VM omits an unchanged FSM leaf');
+
+# Start with block 0 half full and its free space advertised. Each write fits
+# a new tuple version on that block and leaves less than 20% free. Only HOT
+# should leave the FSM entry alone.
+my $blksz = $node_primary->safe_psql('postgres', 'SHOW block_size');
+my $payload = 'x' x int($blksz / 3);
+my @writes = (
+	['INSERT', "INSERT INTO dml_test VALUES (2, '$payload')"],
+	['MULTI_INSERT', "COPY dml_test FROM STDIN;\n2\t$payload\n\\.\n"],
+	['UPDATE', "UPDATE dml_test SET id = 2, payload = '$payload'"],
+	['HOT_UPDATE', "UPDATE dml_test SET payload = '$payload'"],
+);
+for my $case (@writes)
+{
+	my ($type, $sql) = @$case;
+	$node_primary->safe_psql('postgres', qq{
+		CREATE TABLE dml_test (id integer PRIMARY KEY, payload text);
+		ALTER TABLE dml_test ALTER COLUMN payload SET STORAGE PLAIN;
+		INSERT INTO dml_test VALUES (1, repeat('x', $blksz / 2));
+		VACUUM (FREEZE) dml_test;
+	});
+	my $before = $node_primary->lsn('flush');
+	$node_primary->safe_psql('postgres', $sql);
+	my $after = $node_primary->lsn('flush');
+	my $expected = $type eq 'HOT_UPDATE' ? 'f' : 't';
+	is($node_primary->safe_psql('postgres', qq{
+		SELECT bool_or(relforknumber = 1)
+		FROM pg_get_wal_block_info('$before', '$after', false)
+		WHERE split_part(record_type, '+', 1) = '$type'
+			AND relfilenode = pg_relation_filenode('dml_test')
+	}), $expected, "FSM block reference for $type");
+	$node_primary->wait_for_catchup($node_standby);
+	my $query = "SELECT pg_freespace('dml_test', 0)";
+	is($node_standby->safe_psql('postgres', $query), $node_primary->safe_psql('postgres', $query),
+		"FSM category after replaying $type");
+	$node_primary->safe_psql('postgres', 'DROP TABLE dml_test');
+}
+
+# If the new version goes on another page, the WAL byte count belongs to
+# that page, not to the old tuple's block on the same FSM leaf.
+$node_primary->safe_psql('postgres', qq{
+	CREATE TABLE moved_test (id integer, payload text);
+	ALTER TABLE moved_test ALTER COLUMN payload SET STORAGE PLAIN;
+	INSERT INTO moved_test VALUES (1, repeat('x', $blksz * 7 / 10)),
+		(2, repeat('x', $blksz / 2));
+	VACUUM moved_test;
+	UPDATE moved_test SET payload = repeat('y', $blksz * 4 / 10) WHERE id = 1;
+});
+$node_primary->wait_for_catchup($node_standby);
+my $moved_map = q{SELECT blkno, avail FROM pg_freespace('moved_test') ORDER BY blkno};
+is($node_standby->safe_psql('postgres', $moved_map), $node_primary->safe_psql('postgres', $moved_map),
+	'cross-page update replays the destination slot');
+
+# An all-frozen multi-insert advertises space even on a nearly empty page.
+$node_primary->safe_psql('postgres', q{
+BEGIN;
+CREATE TABLE frozen_test (id integer);
+COPY frozen_test FROM STDIN (FREEZE);
+1
+\.
+COMMIT;
+});
+$node_primary->wait_for_catchup($node_standby);
+my $space = $node_primary->safe_psql('postgres', "SELECT pg_freespace('frozen_test', 0)");
+cmp_ok($space, '>', $blksz / 5, 'COPY FREEZE advertises free space');
+is($node_standby->safe_psql('postgres', "SELECT pg_freespace('frozen_test', 0)"),
+	$space, 'COPY FREEZE replays the FSM category');
 
 # Exercise FSM-driven insertion after truncation and promotion.
 

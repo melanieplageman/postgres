@@ -411,7 +411,6 @@ heap_xlog_insert(XLogReaderState *record)
 	HeapTupleHeader htup;
 	xl_heap_header xlhdr;
 	uint32		newlen;
-	Size		freespace = 0;
 	RelFileLocator target_locator;
 	BlockNumber blkno;
 	ItemPointerData target_tid;
@@ -482,7 +481,6 @@ heap_xlog_insert(XLogReaderState *record)
 		if (PageAddItem(page, htup, newlen, xlrec->offnum, true, true) == InvalidOffsetNumber)
 			elog(PANIC, "failed to add tuple");
 
-		freespace = PageGetHeapFreeSpace(page); /* needed to update FSM below */
 
 		/*
 		 * Set the page prunable to trigger on-access pruning later, which may
@@ -502,17 +500,7 @@ heap_xlog_insert(XLogReaderState *record)
 	if (BufferIsValid(buffer))
 		UnlockReleaseBuffer(buffer);
 
-	/*
-	 * If the page is running low on free space, update the FSM as well.
-	 * Arbitrarily, our definition of "low" is less than 20%. We can't do much
-	 * better than that without knowing the fill-factor for the table.
-	 *
-	 * XXX: Don't do this if the page was restored from full page image. We
-	 * don't bother to update the FSM in that case, it doesn't need to be
-	 * totally accurate anyway.
-	 */
-	if (action == BLK_NEEDS_REDO && freespace < BLCKSZ / 5)
-		XLogRecordPageWithFreeSpace(target_locator, blkno, freespace);
+	heap_xlog_update_fsm(record, HEAP_INSERT_BLKREF_FSM, blkno);
 }
 
 /*
@@ -534,7 +522,6 @@ heap_xlog_multi_insert(XLogReaderState *record)
 	}			tbuf;
 	HeapTupleHeader htup;
 	uint32		newlen;
-	Size		freespace = 0;
 	int			i;
 	bool		isinit = (XLogRecGetInfo(record) & XLOG_HEAP_INIT_PAGE) != 0;
 	XLogRedoAction action;
@@ -669,38 +656,7 @@ heap_xlog_multi_insert(XLogReaderState *record)
 	}
 
 	if (BufferIsValid(buffer))
-	{
-		/*
-		 * If we are marking the page all-frozen or the page is running low on
-		 * free space, update the FSM as well. Arbitrarily, our definition of
-		 * "low" is less than 20%. We can't do much better than that without
-		 * knowing the fill-factor for the table.
-		 *
-		 * XXX: Unless setting the page all-frozen, we don't do this if the
-		 * page was restored from full page image. We don't bother to update
-		 * the FSM in that case, it doesn't need to be totally accurate
-		 * anyway.
-		 *
-		 * If setting the page all-frozen, we update the FSM regardless since,
-		 * once frozen, we lose the chance to update it during vacuum after
-		 * promotion.
-		 */
-		bool		update_fsm = false;
-
-		if (xlrec->flags & XLH_INSERT_ALL_FROZEN_SET ||
-			action == BLK_NEEDS_REDO)
-		{
-			freespace = PageGetHeapFreeSpace(BufferGetPage(buffer));
-			if (xlrec->flags & XLH_INSERT_ALL_FROZEN_SET ||
-				freespace < BLCKSZ / 5)
-				update_fsm = true;
-		}
-
 		UnlockReleaseBuffer(buffer);
-
-		if (update_fsm)
-			XLogRecordPageWithFreeSpace(rlocator, blkno, freespace);
-	}
 
 	buffer = InvalidBuffer;
 
@@ -727,7 +683,7 @@ heap_xlog_multi_insert(XLogReaderState *record)
 	 * heap_xlog_prune_freeze()).
 	 */
 	if ((xlrec->flags & XLH_INSERT_ALL_FROZEN_SET) &&
-		XLogReadBufferForRedoExtended(record, 1, RBM_ZERO_ON_ERROR, false,
+		XLogReadBufferForRedoExtended(record, HEAP_MULTI_INSERT_BLKREF_VM, RBM_ZERO_ON_ERROR, false,
 									  &vmbuffer) == BLK_NEEDS_REDO)
 	{
 		Page		vmpage = BufferGetPage(vmbuffer);
@@ -744,6 +700,7 @@ heap_xlog_multi_insert(XLogReaderState *record)
 
 	if (BufferIsValid(vmbuffer))
 		UnlockReleaseBuffer(vmbuffer);
+	heap_xlog_update_fsm(record, HEAP_MULTI_INSERT_BLKREF_FSM, blkno);
 }
 
 /*
@@ -778,7 +735,6 @@ heap_xlog_update(XLogReaderState *record, bool hot_update)
 	}			tbuf;
 	xl_heap_header xlhdr;
 	uint32		newlen;
-	Size		freespace = 0;
 	XLogRedoAction oldaction;
 	XLogRedoAction newaction;
 
@@ -1033,9 +989,6 @@ heap_xlog_update(XLogReaderState *record, bool hot_update)
 		if (xlrec->flags & XLH_UPDATE_NEW_ALL_VISIBLE_CLEARED)
 			PageClearAllVisible(npage);
 
-		/* needed to update FSM below */
-		freespace = PageGetHeapFreeSpace(npage);
-
 		PageSetLSN(npage, lsn);
 		/* See heap_insert() for why we set pd_prune_xid on insert */
 		PageSetPrunable(npage, XLogRecGetXid(record));
@@ -1047,23 +1000,7 @@ heap_xlog_update(XLogReaderState *record, bool hot_update)
 	if (BufferIsValid(obuffer))
 		UnlockReleaseBuffer(obuffer);
 
-	/*
-	 * If the new page is running low on free space, update the FSM as well.
-	 * Arbitrarily, our definition of "low" is less than 20%. We can't do much
-	 * better than that without knowing the fill-factor for the table.
-	 *
-	 * However, don't update the FSM on HOT updates, because after crash
-	 * recovery, either the old or the new tuple will certainly be dead and
-	 * prunable. After pruning, the page will have roughly as much free space
-	 * as it did before the update, assuming the new tuple is about the same
-	 * size as the old one.
-	 *
-	 * XXX: Don't do this if the page was restored from full page image. We
-	 * don't bother to update the FSM in that case, it doesn't need to be
-	 * totally accurate anyway.
-	 */
-	if (newaction == BLK_NEEDS_REDO && !hot_update && freespace < BLCKSZ / 5)
-		XLogRecordPageWithFreeSpace(rlocator, newblk, freespace);
+	heap_xlog_update_fsm(record, HEAP_UPDATE_BLKREF_FSM_NEW, newblk);
 }
 
 /*

@@ -475,6 +475,9 @@ RelationAddBlocks(Relation relation, BulkInsertState bistate,
  *	caller using the input-output arguments vmbuffer and vmbuffer_other.
  *	Note that in some cases the caller might have already acquired such pins,
  *	which is indicated by these arguments not being InvalidBuffer on entry.
+ *	Also pin the target's FSM leaf so the caller can lower its estimate after
+ *	a successful insert. A missing leaf already reports zero free space; only
+ *	create it when frozen inserts might need to advertise an all-frozen page.
  *
  *	We normally use FSM to help us find free space.  However,
  *	if HEAP_INSERT_SKIP_FSM is specified, we just append a new empty page to
@@ -509,7 +512,7 @@ RelationGetBufferForTuple(Relation relation, Size len,
 						  Buffer otherBuffer, uint32 options,
 						  BulkInsertState bistate,
 						  Buffer *vmbuffer, Buffer *vmbuffer_other,
-						  int num_pages)
+						  Buffer *fsmbuffer, int num_pages)
 {
 	bool		use_fsm = !(options & HEAP_INSERT_SKIP_FSM);
 	Buffer		buffer = InvalidBuffer;
@@ -524,6 +527,8 @@ RelationGetBufferForTuple(Relation relation, Size len,
 	bool		recheckVmPins;
 
 	len = MAXALIGN(len);		/* be conservative */
+	if (!use_fsm && !(options & HEAP_INSERT_FROZEN))
+		fsmbuffer = NULL;
 
 	/* if the caller doesn't know by how many pages to extend, extend by 1 */
 	if (num_pages <= 0)
@@ -606,6 +611,10 @@ RelationGetBufferForTuple(Relation relation, Size len,
 loop:
 	while (targetBlock != InvalidBlockNumber)
 	{
+		if (fsmbuffer)
+			FreeSpaceMapPinExtended(relation, targetBlock, fsmbuffer,
+									options & HEAP_INSERT_FROZEN);
+
 		/*
 		 * Read and exclusive-lock the target block, as well as the other
 		 * block if one was given, taking suitable care with lock ordering and
@@ -767,8 +776,8 @@ loop:
 			 * page to try.
 			 */
 			targetBlock = FreeSpaceMapRecordAndSearch(relation, targetBlock,
-													 pageFreeSpace, targetFreeSpace,
-													 bistate ? &bistate->fsmbuffer : NULL);
+													  pageFreeSpace, targetFreeSpace,
+													  bistate ? &bistate->fsmbuffer : NULL);
 		}
 	}
 
@@ -795,6 +804,15 @@ loop:
 			unlockedTargetBuffer = true;
 			visibilitymap_pin(relation, targetBlock, vmbuffer);
 		}
+	}
+
+	if (fsmbuffer && !FreeSpaceMapPinOk(targetBlock, *fsmbuffer))
+	{
+		if (!unlockedTargetBuffer)
+			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+		unlockedTargetBuffer = true;
+		FreeSpaceMapPinExtended(relation, targetBlock, fsmbuffer,
+								options & HEAP_INSERT_FROZEN);
 	}
 
 	/*

@@ -46,6 +46,7 @@
 #include "executor/instrument_node.h"
 #include "pgstat.h"
 #include "port/pg_bitutils.h"
+#include "storage/freespace.h"
 #include "storage/lmgr.h"
 #include "storage/predicate.h"
 #include "storage/proc.h"
@@ -61,7 +62,8 @@ static HeapTuple heap_prepare_insert(Relation relation, HeapTuple tup,
 									 TransactionId xid, CommandId cid, uint32 options);
 static XLogRecPtr log_heap_update(Relation reln, Buffer oldbuf,
 								  Buffer vmbuffer_old, Buffer newbuf,
-								  Buffer vmbuffer_new, HeapTuple oldtup,
+								  Buffer vmbuffer_new, Buffer fsmbuffer, uint16 space_avail,
+								  HeapTuple oldtup,
 								  HeapTuple newtup, HeapTuple old_key_tuple,
 								  bool all_visible_cleared, bool new_all_visible_cleared,
 								  bool walLogical);
@@ -2041,6 +2043,10 @@ heap_insert(Relation relation, HeapTuple tup, CommandId cid,
 	Buffer		vmbuffer = InvalidBuffer;
 	bool		clear_all_visible = false;
 	bool		vmbuffer_modified = false;
+	Buffer		local_fsm = InvalidBuffer;
+	Buffer	   *fsmbuffer = bistate ? &bistate->fsmbuffer : &local_fsm;
+	uint16		space_avail;
+	bool		fsm_changed = false;
 
 	/* Cheap, simplistic check that the tuple matches the rel's rowtype. */
 	Assert(HeapTupleHeaderGetNatts(tup->t_data) <=
@@ -2062,8 +2068,7 @@ heap_insert(Relation relation, HeapTuple tup, CommandId cid,
 	 */
 	buffer = RelationGetBufferForTuple(relation, heaptup->t_len,
 									   InvalidBuffer, options, bistate,
-									   &vmbuffer, NULL,
-									   0);
+									   &vmbuffer, NULL, fsmbuffer, 0);
 
 	page = BufferGetPage(buffer);
 
@@ -2125,6 +2130,12 @@ heap_insert(Relation relation, HeapTuple tup, CommandId cid,
 		PageSetPrunable(page, xid);
 
 	MarkBufferDirty(buffer);
+	if (!(options & HEAP_INSERT_SKIP_FSM))
+	{
+		space_avail = PageGetHeapFreeSpace(page);
+		fsm_changed = FreeSpaceMapUpdateAfterInsert(*fsmbuffer, BufferGetBlockNumber(buffer),
+													space_avail, false);
+	}
 
 	/* XLOG stuff */
 	if (RelationNeedsWAL(relation))
@@ -2203,17 +2214,28 @@ heap_insert(Relation relation, HeapTuple tup, CommandId cid,
 
 		if (vmbuffer_modified)
 			XLogRegisterBuffer(HEAP_INSERT_BLKREF_VM, vmbuffer, 0);
+		if (fsm_changed)
+		{
+			XLogRegisterBuffer(HEAP_INSERT_BLKREF_FSM, *fsmbuffer, 0);
+			XLogRegisterBufData(HEAP_INSERT_BLKREF_FSM, &space_avail, sizeof(space_avail));
+		}
 
 		recptr = XLogInsert(RM_HEAP_ID, info);
 
 		PageSetLSN(page, recptr);
 
+		if (fsm_changed)
+			PageSetLSN(BufferGetPage(*fsmbuffer), recptr);
 		if (vmbuffer_modified)
 			PageSetLSN(BufferGetPage(vmbuffer), recptr);
 	}
 
 	END_CRIT_SECTION();
 
+	if (fsm_changed)
+		LockBuffer(*fsmbuffer, BUFFER_LOCK_UNLOCK);
+	if (BufferIsValid(local_fsm))
+		ReleaseBuffer(local_fsm);
 	UnlockReleaseBuffer(buffer);
 
 	/*
@@ -2351,6 +2373,8 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 	bool		need_tuple_data = RelationIsLogicallyLogged(relation);
 	bool		need_cids = RelationIsAccessibleInLogicalDecoding(relation);
 	bool		starting_with_empty_page = false;
+	Buffer		local_fsm = InvalidBuffer;
+	Buffer	   *fsmbuffer = bistate ? &bistate->fsmbuffer : &local_fsm;
 	int			npages = 0;
 	int			npages_used = 0;
 
@@ -2407,6 +2431,8 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 		Buffer		buffer;
 		bool		clear_all_visible = false;
 		bool		all_frozen_set = false;
+		bool		fsm_changed = false;
+		uint16		space_avail;
 		bool		vmbuffer_modified = false;
 		int			nthispage;
 
@@ -2440,7 +2466,7 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 		 */
 		buffer = RelationGetBufferForTuple(relation, heaptuples[ndone]->t_len,
 										   InvalidBuffer, options, bistate,
-										   &vmbuffer, NULL,
+										   &vmbuffer, NULL, fsmbuffer,
 										   npages - npages_used);
 		page = BufferGetPage(buffer);
 
@@ -2531,6 +2557,12 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 			PageSetPrunable(page, xid);
 
 		MarkBufferDirty(buffer);
+		if (all_frozen_set || !(options & HEAP_INSERT_SKIP_FSM))
+		{
+			space_avail = PageGetHeapFreeSpace(page);
+			fsm_changed = FreeSpaceMapUpdateAfterInsert(*fsmbuffer, BufferGetBlockNumber(buffer),
+														space_avail, all_frozen_set);
+		}
 
 		/* XLOG stuff */
 		if (needwal)
@@ -2644,6 +2676,11 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 							   REGBUF_STANDARD | bufflags);
 			if (all_frozen_set || vmbuffer_modified)
 				XLogRegisterBuffer(HEAP_MULTI_INSERT_BLKREF_VM, vmbuffer, 0);
+			if (fsm_changed)
+			{
+				XLogRegisterBuffer(HEAP_MULTI_INSERT_BLKREF_FSM, *fsmbuffer, 0);
+				XLogRegisterBufData(HEAP_MULTI_INSERT_BLKREF_FSM, &space_avail, sizeof(space_avail));
+			}
 
 			XLogRegisterBufData(HEAP_MULTI_INSERT_BLKREF_HEAP, tupledata,
 								totaldatalen);
@@ -2654,6 +2691,8 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 			recptr = XLogInsert(RM_HEAP2_ID, info);
 
 			PageSetLSN(page, recptr);
+			if (fsm_changed)
+				PageSetLSN(BufferGetPage(*fsmbuffer), recptr);
 			if (all_frozen_set || vmbuffer_modified)
 			{
 				Assert(BufferIsDirty(vmbuffer));
@@ -2662,6 +2701,8 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 		}
 
 		END_CRIT_SECTION();
+		if (fsm_changed)
+			LockBuffer(*fsmbuffer, BUFFER_LOCK_UNLOCK);
 
 		/*
 		 * We locked vmbuffer if clear_all_visible was true regardless of
@@ -2680,7 +2721,9 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 		 */
 	}
 
-	/* We're done with inserting all tuples, so release the last vmbuffer. */
+	/* Release map pins not retained by the bulk insert state */
+	if (BufferIsValid(local_fsm))
+		ReleaseBuffer(local_fsm);
 	if (vmbuffer != InvalidBuffer)
 		ReleaseBuffer(vmbuffer);
 
@@ -3330,6 +3373,9 @@ heap_update(Relation relation, const ItemPointerData *otid, HeapTuple newtup,
 	bool		have_tuple_lock = false;
 	bool		iscombo;
 	bool		use_hot_update = false;
+	Buffer		fsmbuffer = InvalidBuffer;
+	uint16		space_avail = 0;
+	bool		fsm_changed = false;
 	bool		summarized_update = false;
 	bool		key_intact;
 	bool		clear_all_visible = false;
@@ -3399,6 +3445,9 @@ heap_update(Relation relation, const ItemPointerData *otid, HeapTuple newtup,
 
 	block = ItemPointerGetBlockNumber(otid);
 	INJECTION_POINT("heap_update-before-pin", NULL);
+	/* Without HOT-blocking attributes, a same-page update will be HOT */
+	if (!bms_is_empty(hot_attrs))
+		FreeSpaceMapPinExtended(relation, block, &fsmbuffer, false);
 	buffer = ReadBuffer(relation, block);
 	page = BufferGetPage(buffer);
 
@@ -3444,6 +3493,8 @@ heap_update(Relation relation, const ItemPointerData *otid, HeapTuple newtup,
 
 		UnlockReleaseBuffer(buffer);
 		Assert(!have_tuple_lock);
+		if (BufferIsValid(fsmbuffer))
+			ReleaseBuffer(fsmbuffer);
 		if (vmbuffer != InvalidBuffer)
 			ReleaseBuffer(vmbuffer);
 		tmfd->ctid = *otid;
@@ -3759,6 +3810,8 @@ l2:
 		UnlockReleaseBuffer(buffer);
 		if (have_tuple_lock)
 			UnlockTupleTuplock(relation, &(oldtup.t_self), *lockmode);
+		if (BufferIsValid(fsmbuffer))
+			ReleaseBuffer(fsmbuffer);
 		if (vmbuffer != InvalidBuffer)
 			ReleaseBuffer(vmbuffer);
 		*update_indexes = TU_None;
@@ -4046,7 +4099,7 @@ l2:
 				/* It doesn't fit, must use RelationGetBufferForTuple. */
 				newbuf = RelationGetBufferForTuple(relation, heaptup->t_len,
 												   buffer, 0, NULL,
-												   &vmbuffer_new, &vmbuffer,
+												   &vmbuffer_new, &vmbuffer, &fsmbuffer,
 												   0);
 				/* We're all done. */
 				break;
@@ -4302,6 +4355,12 @@ l2:
 	if (newbuf != buffer)
 		MarkBufferDirty(newbuf);
 	MarkBufferDirty(buffer);
+	if (!use_hot_update)
+	{
+		space_avail = PageGetHeapFreeSpace(newpage);
+		fsm_changed = FreeSpaceMapUpdateAfterInsert(fsmbuffer, BufferGetBlockNumber(newbuf),
+													space_avail, false);
+	}
 
 	/* XLOG stuff */
 	if (RelationNeedsWAL(relation))
@@ -4322,6 +4381,7 @@ l2:
 								 vmbuffer_modified ? vmbuffer : InvalidBuffer,
 								 newbuf,
 								 vmbuffer_new_modified ? vmbuffer_new : InvalidBuffer,
+								 fsm_changed ? fsmbuffer : InvalidBuffer, space_avail,
 								 &oldtup, heaptup,
 								 old_key_tuple,
 								 clear_all_visible,
@@ -4337,10 +4397,16 @@ l2:
 			PageSetLSN(BufferGetPage(vmbuffer), recptr);
 		if (vmbuffer_new_modified)
 			PageSetLSN(BufferGetPage(vmbuffer_new), recptr);
+		if (fsm_changed)
+			PageSetLSN(BufferGetPage(fsmbuffer), recptr);
 	}
 
 	END_CRIT_SECTION();
 
+	if (fsm_changed)
+		LockBuffer(fsmbuffer, BUFFER_LOCK_UNLOCK);
+	if (BufferIsValid(fsmbuffer))
+		ReleaseBuffer(fsmbuffer);
 	if (unlock_vmbuffer)
 		LockBuffer(vmbuffer, BUFFER_LOCK_UNLOCK);
 	if (unlock_vmbuffer_new)
@@ -9064,6 +9130,7 @@ bottomup_sort_and_shrink(TM_IndexDeleteOp *delstate)
 static XLogRecPtr
 log_heap_update(Relation reln, Buffer oldbuf, Buffer vmbuffer_old,
 				Buffer newbuf, Buffer vmbuffer_new,
+				Buffer fsmbuffer, uint16 space_avail,
 				HeapTuple oldtup, HeapTuple newtup,
 				HeapTuple old_key_tuple,
 				bool all_visible_cleared, bool new_all_visible_cleared,
@@ -9288,6 +9355,11 @@ log_heap_update(Relation reln, Buffer oldbuf, Buffer vmbuffer_old,
 
 	if (BufferIsValid(vmbuffer_old))
 		XLogRegisterBuffer(HEAP_UPDATE_BLKREF_VM_OLD, vmbuffer_old, 0);
+	if (BufferIsValid(fsmbuffer))
+	{
+		XLogRegisterBuffer(HEAP_UPDATE_BLKREF_FSM_NEW, fsmbuffer, 0);
+		XLogRegisterBufData(HEAP_UPDATE_BLKREF_FSM_NEW, &space_avail, sizeof(space_avail));
+	}
 
 	/* filtering by origin on a row level is much more efficient */
 	XLogSetRecordFlags(XLOG_INCLUDE_ORIGIN);

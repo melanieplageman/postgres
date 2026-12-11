@@ -58,6 +58,6 @@ extern Buffer RelationGetBufferForTuple(Relation relation, Size len,
 										Buffer otherBuffer, uint32 options,
 										BulkInsertStateData *bistate,
 										Buffer *vmbuffer, Buffer *vmbuffer_other,
-										int num_pages);
+										Buffer *fsmbuffer, int num_pages);
 
 #endif							/* HIO_H */

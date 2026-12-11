@@ -33,9 +33,12 @@ extern void RecordPageWithFreeSpace(Relation rel, BlockNumber heapBlk,
 									Size spaceAvail);
 extern bool FreeSpaceMapUpdate(BlockNumber heapBlk, Size spaceAvail, Buffer fsmbuffer);
 extern void FreeSpaceMapPin(Relation rel, BlockNumber heapBlk, Buffer *buf);
+extern bool FreeSpaceMapPinOk(BlockNumber heapBlk, Buffer buf);
+extern void FreeSpaceMapPinExtended(Relation rel, BlockNumber heapBlk,
+									Buffer *buf, bool extend);
+extern bool FreeSpaceMapUpdateAfterInsert(Buffer buf, BlockNumber heapBlk,
+										  Size avail, bool all_frozen);
 extern void RecordPageWithFreeSpaceHint(Buffer buf, BlockNumber heapBlk, Size avail);
-extern void XLogRecordPageWithFreeSpace(RelFileLocator rlocator, BlockNumber heapBlk,
-										Size spaceAvail);
 
 extern BlockNumber FreeSpaceMapPrepareTruncateRel(Relation rel,
 												  BlockNumber nblocks);
