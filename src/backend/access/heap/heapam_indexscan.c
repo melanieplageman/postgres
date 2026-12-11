@@ -78,6 +78,7 @@ heapam_index_scan_begin(IndexScanDesc scan, uint32 flags)
 	hscan->xs_cbuf = InvalidBuffer;
 	hscan->xs_blk = InvalidBlockNumber;
 	hscan->xs_vmbuffer = InvalidBuffer;
+	hscan->xs_fsmbuffer = InvalidBuffer;
 
 	/* Remember if scan is read-only */
 	hscan->xs_readonly = (flags & SO_HINT_REL_READ_ONLY) != 0;
@@ -101,7 +102,7 @@ heapam_index_scan_reset(IndexScanDesc scan)
 	hscan->xs_blkswitch_count = 0;
 
 	/*
-	 * Deliberately avoid dropping pins now held in xs_cbuf and xs_vmbuffer.
+	 * Deliberately retain the heap, VM and FSM pins across index rescans.
 	 * This saves cycles during certain tight nested loop joins (it can avoid
 	 * repeated pinning and unpinning of the same buffer across rescans).
 	 */
@@ -119,6 +120,8 @@ heapam_index_scan_end(IndexScanDesc scan)
 	/* drop pin if there's a pinned visibility map page */
 	if (BufferIsValid(hscan->xs_vmbuffer))
 		ReleaseBuffer(hscan->xs_vmbuffer);
+	if (BufferIsValid(hscan->xs_fsmbuffer))
+		ReleaseBuffer(hscan->xs_fsmbuffer);
 
 	pfree(hscan);
 }
@@ -473,7 +476,7 @@ heapam_index_heap_fetch(IndexScanDesc scan, IndexScanHeapData *hscan,
 		 * Prune page when it is pinned for the first time
 		 */
 		heap_page_prune_opt(rel, hscan->xs_cbuf, &hscan->xs_vmbuffer,
-							hscan->xs_readonly);
+							&hscan->xs_fsmbuffer, hscan->xs_readonly);
 	}
 
 	Assert(BufferGetBlockNumber(hscan->xs_cbuf) == hscan->xs_blk);

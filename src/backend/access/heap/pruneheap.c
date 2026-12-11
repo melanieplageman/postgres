@@ -253,10 +253,9 @@ static bool heap_page_will_set_vm(PruneState *prstate, PruneReason reason,
  *
  * Caller must have pin on the buffer, and must *not* have a lock on it.
  *
- * This function may pin *vmbuffer. It's passed by reference so the caller can
- * reuse the pin across calls, avoiding repeated pin/unpin cycles. If we find
- * VM corruption during pruning, we will fix it. Caller is responsible for
- * unpinning *vmbuffer.
+ * The caller supplies and retains the VM and FSM pins so that successive
+ * heap pages can reuse the same map buffers. If we find VM corruption
+ * during pruning, we will fix it. The caller releases both pins.
  *
  * rel_read_only is true if we determined at plan time that the query does not
  * modify the relation. It is counterproductive to set the VM if the query
@@ -271,7 +270,7 @@ static bool heap_page_will_set_vm(PruneState *prstate, PruneReason reason,
  */
 void
 heap_page_prune_opt(Relation relation, Buffer buffer, Buffer *vmbuffer,
-					bool rel_read_only)
+					Buffer *fsmbuffer, bool rel_read_only)
 {
 	Page		page = BufferGetPage(buffer);
 	TransactionId prune_xid;
@@ -405,13 +404,18 @@ heap_page_prune_opt(Relation relation, Buffer buffer, Buffer *vmbuffer,
 		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
 
 		/*
-		 * RecordPageWithFreeSpace() only dirties the FSM when the recorded
+		 * RecordPageWithFreeSpaceHint() only dirties the FSM when the recorded
 		 * free-space category actually changes. Note that vacuum will still
 		 * do FreeSpaceMapVacuum() for ranges of pages that are skipped, so we
 		 * don't have to worry about that here.
 		 */
 		if (record_free_space)
-			RecordPageWithFreeSpace(relation, BufferGetBlockNumber(buffer), freespace);
+		{
+			BlockNumber blkno = BufferGetBlockNumber(buffer);
+
+			FreeSpaceMapPin(relation, blkno, fsmbuffer);
+			RecordPageWithFreeSpaceHint(*fsmbuffer, blkno, freespace);
+		}
 	}
 }
 
