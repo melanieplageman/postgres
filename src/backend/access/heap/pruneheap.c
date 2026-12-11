@@ -322,16 +322,13 @@ heap_page_prune_opt(Relation relation, Buffer buffer, Buffer *vmbuffer,
 
 	if (PageIsFull(page) || PageGetHeapFreeSpace(page) < minfree)
 	{
-		bool		record_free_space = false;
-		Size		freespace = 0;
-
 		/*
-		 * Pin the VM page before taking the heap cleanup lock. This may
-		 * occasionally lead to an unnecessary pin when the buffer is
-		 * contended, but the same VM page covers many heap pages, so there is
-		 * a good chance for the work to be reusable.
+		 * Pin the maps before taking the heap cleanup lock. Only scans that
+		 * may set the VM need the FSM leaf. Both pins can serve many pages.
 		 */
 		visibilitymap_pin(relation, BufferGetBlockNumber(buffer), vmbuffer);
+		if (rel_read_only)
+			FreeSpaceMapPin(relation, BufferGetBlockNumber(buffer), fsmbuffer);
 
 		/* OK, try to get exclusive buffer lock */
 		if (!ConditionalLockBufferForCleanup(buffer))
@@ -364,7 +361,10 @@ heap_page_prune_opt(Relation relation, Buffer buffer, Buffer *vmbuffer,
 			 */
 			params.options = HEAP_PAGE_PRUNE_ALLOW_FAST_PATH;
 			if (rel_read_only)
-				params.options |= HEAP_PAGE_PRUNE_SET_VM;
+			{
+				params.options |= HEAP_PAGE_PRUNE_SET_VM | HEAP_PAGE_PRUNE_SET_FSM;
+				params.fsmbuffer = *fsmbuffer;
+			}
 
 			heap_page_prune_and_freeze(&params, &presult, &dummy_off_loc,
 									   NULL, NULL);
@@ -386,37 +386,10 @@ heap_page_prune_opt(Relation relation, Buffer buffer, Buffer *vmbuffer,
 			if (presult.ndeleted > presult.nnewlpdead)
 				pgstat_update_heap_dead_tuples(relation,
 											   presult.ndeleted - presult.nnewlpdead);
-
-			/*
-			 * If this prune newly set the page all-visible, VACUUM may later
-			 * skip the page and not update the free space map (FSM) for it.
-			 * Keep the FSM from going stale by recording it now. We do not
-			 * want to update the freespace map otherwise, to reserve
-			 * freespace on this page for HOT updates.
-			 */
-			if (presult.newly_all_visible)
-			{
-				record_free_space = true;
-				freespace = PageGetHeapFreeSpace(page);
-			}
 		}
 
 		/* And release buffer lock */
 		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-
-		/*
-		 * RecordPageWithFreeSpaceHint() only dirties the FSM when the recorded
-		 * free-space category actually changes. Note that vacuum will still
-		 * do FreeSpaceMapVacuum() for ranges of pages that are skipped, so we
-		 * don't have to worry about that here.
-		 */
-		if (record_free_space)
-		{
-			BlockNumber blkno = BufferGetBlockNumber(buffer);
-
-			FreeSpaceMapPin(relation, blkno, fsmbuffer);
-			RecordPageWithFreeSpaceHint(*fsmbuffer, blkno, freespace);
-		}
 	}
 }
 
@@ -441,7 +414,8 @@ prune_freeze_setup(PruneFreezeParams *params,
 
 	/* cutoffs must be provided if we will attempt freezing */
 	Assert(!(params->options & HEAP_PAGE_PRUNE_FREEZE) || params->cutoffs);
-	Assert(params->reason != PRUNE_VACUUM_SCAN || BufferIsValid(params->fsmbuffer));
+	Assert(BufferIsValid(params->fsmbuffer) ||
+		   (params->reason == PRUNE_ON_ACCESS && !(params->options & HEAP_PAGE_PRUNE_SET_FSM)));
 	prstate->attempt_freeze = (params->options & HEAP_PAGE_PRUNE_FREEZE) != 0;
 	prstate->attempt_set_vm = (params->options & HEAP_PAGE_PRUNE_SET_VM) != 0;
 	prstate->cutoffs = params->cutoffs;
@@ -1094,11 +1068,17 @@ heap_page_will_set_vm(PruneState *prstate, PruneReason reason,
 
 /* Decide whether to refresh the FSM estimate after pruning this page */
 static bool
-heap_page_will_set_fsm(const PruneFreezeParams *params, int lpdead_items)
+heap_page_will_set_fsm(const PruneFreezeParams *params, int lpdead_items,
+					   bool do_set_vm)
 {
+	bool		set_fsm = (params->options & HEAP_PAGE_PRUNE_SET_FSM) != 0;
+
+	/* On access, reserve free space for HOT unless VACUUM may skip the page */
+	if (params->reason == PRUNE_ON_ACCESS)
+		return set_fsm && do_set_vm;
+
 	/* Record space on VACUUM's last planned visit to this page */
-	return params->reason == PRUNE_VACUUM_SCAN &&
-		((params->options & HEAP_PAGE_PRUNE_SET_FSM) || lpdead_items == 0);
+	return set_fsm || lpdead_items == 0;
 }
 
 /*
@@ -1142,7 +1122,7 @@ prune_freeze_fast_path(const PruneFreezeParams *params, PruneState *prstate,
 		MarkBufferDirtyHint(prstate->buffer, true);
 	}
 
-	if (heap_page_will_set_fsm(params, prstate->lpdead_items))
+	if (heap_page_will_set_fsm(params, prstate->lpdead_items, false))
 		RecordPageWithFreeSpaceHint(params->fsmbuffer, prstate->block, PageGetHeapFreeSpace(page));
 
 	if (PageIsEmpty(page))
@@ -1328,7 +1308,7 @@ heap_page_prune_and_freeze(PruneFreezeParams *params,
 	Assert(!prstate.set_all_visible || (prstate.lpdead_items == 0));
 
 	do_set_vm = heap_page_will_set_vm(&prstate, params->reason, do_prune, do_freeze);
-	do_update_fsm = heap_page_will_set_fsm(params, prstate.lpdead_items);
+	do_update_fsm = heap_page_will_set_fsm(params, prstate.lpdead_items, do_set_vm);
 	update_heap = do_prune || do_freeze || do_set_vm;
 
 	/*
