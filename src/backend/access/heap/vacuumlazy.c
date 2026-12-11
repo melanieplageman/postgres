@@ -447,7 +447,8 @@ static bool lazy_vacuum_all_indexes(LVRelState *vacrel);
 static void lazy_vacuum_heap_rel(LVRelState *vacrel);
 static void lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber blkno,
 								  Buffer buffer, OffsetNumber *deadoffsets,
-								  int num_offsets, Buffer vmbuffer);
+								  int num_offsets, Buffer vmbuffer,
+								  Buffer fsmbuffer);
 static bool lazy_check_wraparound_failsafe(LVRelState *vacrel);
 static void lazy_cleanup_all_indexes(LVRelState *vacrel);
 static IndexBulkDeleteResult *lazy_vacuum_one_index(Relation indrel,
@@ -2638,6 +2639,7 @@ lazy_vacuum_heap_rel(LVRelState *vacrel)
 	ReadStream *stream;
 	BlockNumber vacuumed_pages = 0;
 	Buffer		vmbuffer = InvalidBuffer;
+	Buffer		fsmbuffer = InvalidBuffer;
 	LVSavedErrInfo saved_err_info;
 	TidStoreIter *iter;
 
@@ -2677,9 +2679,7 @@ lazy_vacuum_heap_rel(LVRelState *vacrel)
 	{
 		BlockNumber blkno;
 		Buffer		buf;
-		Page		page;
 		TidStoreIterResult *iter_result;
-		Size		freespace;
 		OffsetNumber offsets[MaxOffsetNumber];
 		int			num_offsets;
 
@@ -2697,33 +2697,26 @@ lazy_vacuum_heap_rel(LVRelState *vacrel)
 		num_offsets = TidStoreGetBlockOffsets(iter_result, offsets, lengthof(offsets));
 		Assert(num_offsets <= lengthof(offsets));
 
-		/*
-		 * Pin the visibility map page in case we need to mark the page
-		 * all-visible.  In most cases this will be very cheap, because we'll
-		 * already have the correct page pinned anyway.
-		 */
+		/* Pin both map pages before taking the heap buffer lock */
 		visibilitymap_pin(vacrel->rel, blkno, &vmbuffer);
+		FreeSpaceMapPin(vacrel->rel, blkno, &fsmbuffer);
 
 		/* We need a non-cleanup exclusive lock to mark dead_items unused */
 		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 		lazy_vacuum_heap_page(vacrel, blkno, buf, offsets,
-							  num_offsets, vmbuffer);
-
-		/* Now that we've vacuumed the page, record its available space */
-		page = BufferGetPage(buf);
-		freespace = PageGetHeapFreeSpace(page);
+							  num_offsets, vmbuffer, fsmbuffer);
 
 		UnlockReleaseBuffer(buf);
-		RecordPageWithFreeSpace(vacrel->rel, blkno, freespace);
 		vacuumed_pages++;
 	}
 
 	read_stream_end(stream);
 	TidStoreEndIterate(iter);
-
 	vacrel->blkno = InvalidBlockNumber;
 	if (BufferIsValid(vmbuffer))
 		ReleaseBuffer(vmbuffer);
+	if (BufferIsValid(fsmbuffer))
+		ReleaseBuffer(fsmbuffer);
 
 	/*
 	 * We set all LP_DEAD items from the first heap pass to LP_UNUSED during
@@ -2747,13 +2740,13 @@ lazy_vacuum_heap_rel(LVRelState *vacrel)
  *						  vacrel->dead_items store.
  *
  * Caller must have an exclusive buffer lock on the buffer (though a full
- * cleanup lock is also acceptable).  vmbuffer must be valid and already have
- * a pin on blkno's visibility map page.
+ * cleanup lock is also acceptable). Both map buffers must be pinned and
+ * cover blkno.
  */
 static void
 lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber blkno, Buffer buffer,
 					  OffsetNumber *deadoffsets, int num_offsets,
-					  Buffer vmbuffer)
+					  Buffer vmbuffer, Buffer fsmbuffer)
 {
 	Page		page = BufferGetPage(buffer);
 	OffsetNumber unused[MaxHeapTuplesPerPage];
@@ -2763,6 +2756,8 @@ lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber blkno, Buffer buffer,
 	bool		all_frozen;
 	LVSavedErrInfo saved_err_info;
 	uint8		vmflags = 0;
+	bool		fsm_changed;
+	uint16		space_avail;
 
 	Assert(vacrel->do_index_vacuuming);
 
@@ -2801,6 +2796,7 @@ lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber blkno, Buffer buffer,
 		 */
 		LockBuffer(vmbuffer, BUFFER_LOCK_EXCLUSIVE);
 	}
+	LockBuffer(fsmbuffer, BUFFER_LOCK_EXCLUSIVE);
 
 	START_CRIT_SECTION();
 
@@ -2840,12 +2836,15 @@ lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber blkno, Buffer buffer,
 	 */
 	MarkBufferDirty(buffer);
 
-	/* XLOG stuff */
+	space_avail = PageGetHeapFreeSpace(page);
+	fsm_changed = FreeSpaceMapUpdate(blkno, space_avail, fsmbuffer);
 	if (RelationNeedsWAL(vacrel->rel))
 	{
 		log_heap_prune_and_freeze(vacrel->rel, buffer,
 								  vmflags != 0 ? vmbuffer : InvalidBuffer,
-								  vmflags, InvalidBuffer, 0,
+								  vmflags,
+								  fsm_changed ? fsmbuffer :
+								  InvalidBuffer, space_avail,
 								  conflict_xid,
 								  false,	/* no cleanup lock required */
 								  PRUNE_VACUUM_CLEANUP,
@@ -2857,6 +2856,7 @@ lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber blkno, Buffer buffer,
 
 	END_CRIT_SECTION();
 
+	LockBuffer(fsmbuffer, BUFFER_LOCK_UNLOCK);
 	if ((vmflags & VISIBILITYMAP_ALL_VISIBLE) != 0)
 	{
 		/* Count the newly set VM page for logging */
