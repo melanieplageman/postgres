@@ -28,6 +28,8 @@ extern BlockNumber RecordAndGetPageWithFreeSpace(Relation rel,
 												 Size spaceNeeded);
 extern void RecordPageWithFreeSpace(Relation rel, BlockNumber heapBlk,
 									Size spaceAvail);
+extern bool FreeSpaceMapUpdate(BlockNumber heapBlk, Size spaceAvail,
+							   Buffer fsmbuffer);
 extern void FreeSpaceMapPin(Relation rel, BlockNumber heapBlk,
 							Buffer *buf);
 extern void RecordPageWithFreeSpaceHint(Buffer buf, BlockNumber heapBlk,

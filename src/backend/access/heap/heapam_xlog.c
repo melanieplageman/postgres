@@ -63,6 +63,42 @@ heap_xlog_vm_clear(XLogReaderState *record,
 		UnlockReleaseBuffer(vmbuffer);
 }
 
+/* Replay an explicit FSM update, or refresh the standby's hint */
+static void
+heap_xlog_update_fsm(XLogReaderState *record, RelFileLocator rlocator,
+					 BlockNumber heapblk, int hint_space)
+{
+	Buffer		buf;
+
+	if (!XLogRecHasBlockRef(record, HEAP_PRUNE_BLKREF_FSM))
+	{
+		if (hint_space >= 0)
+			XLogRecordPageWithFreeSpace(rlocator, heapblk, hint_space);
+		return;
+	}
+	if (XLogReadBufferForRedoExtended(record, HEAP_PRUNE_BLKREF_FSM,
+									  RBM_ZERO_ON_ERROR,
+									  false, &buf) == BLK_NEEDS_REDO)
+	{
+		Page		page = BufferGetPage(buf);
+		Size		len;
+		uint16		space_avail;
+		char	   *data =
+			XLogRecGetBlockData(record, HEAP_PRUNE_BLKREF_FSM, &len);
+
+		Assert(len == sizeof(space_avail));
+		memcpy(&space_avail, data, sizeof(space_avail));
+		if (PageIsNew(page))
+			PageInit(page, BLCKSZ, 0);
+		PageSetLSN(page, record->EndRecPtr);
+		/* Persist the new LSN even when the slot already matches */
+		if (!FreeSpaceMapUpdate(heapblk, space_avail, buf))
+			MarkBufferDirty(buf);
+	}
+	if (BufferIsValid(buf))
+		UnlockReleaseBuffer(buf);
+}
+
 /*
  * Replay XLOG_HEAP2_PRUNE_* records.
  */
@@ -77,8 +113,7 @@ heap_xlog_prune_freeze(XLogReaderState *record)
 	BlockNumber blkno;
 	Buffer		vmbuffer = InvalidBuffer;
 	uint8		vmflags = 0;
-	Size		freespace = 0;
-	bool		do_update_fsm = false;
+	int			hint_space = -1;	/* zero is a valid free-space estimate */
 
 	XLogRecGetBlockTag(record, HEAP_PRUNE_BLKREF_HEAP, &rlocator, NULL,
 					   &blkno);
@@ -230,41 +265,27 @@ heap_xlog_prune_freeze(XLogReaderState *record)
 		 */
 	}
 
-	/*
-	 * If we 1) released any space or line pointers or 2) set PD_ALL_VISIBLE
-	 * or the VM, update the freespace map.
-	 *
-	 * Even when no actual space is freed (when only marking the page
-	 * all-visible or frozen), we still update the FSM. Because the FSM is
-	 * unlogged and maintained heuristically, it often becomes stale on
-	 * standbys. If such a standby is later promoted and runs VACUUM, it will
-	 * skip recalculating free space for pages that were marked
-	 * all-visible/all-frozen. FreeSpaceMapVacuum() can then propagate overly
-	 * optimistic free space values upward, causing future insertions to
-	 * select pages that turn out to be unusable. In bulk, this can lead to
-	 * long stalls.
-	 *
-	 * To prevent this, always update the FSM even when only marking a page
-	 * all-visible/all-frozen.
-	 *
-	 * Do this regardless of whether a full-page image is logged, since FSM
-	 * data is not part of the page itself.
-	 */
 	if (BufferIsValid(buffer))
 	{
-		if ((xlrec.flags & (XLHP_HAS_REDIRECTIONS |
-							XLHP_HAS_DEAD_ITEMS |
-							XLHP_HAS_NOW_UNUSED_ITEMS)) ||
-			(vmflags & VISIBILITYMAP_VALID_BITS))
-		{
-			freespace = PageGetHeapFreeSpace(BufferGetPage(buffer));
-			do_update_fsm = true;
-		}
-
 		/*
-		 * We want to avoid holding an exclusive lock on the heap buffer while
-		 * doing IO (either of the FSM or the VM), so we'll release it now.
+		 * Without a logged FSM leaf, refresh the hint if pruning freed space
+		 * or line pointers, or if the record set VM bits without freeing any
+		 * space. Unlogged FSM hints can be stale on a standby. After
+		 * promotion, VACUUM may skip all-visible or all-frozen pages,
+		 * leaving their free space estimates stale.
+		 * FreeSpaceMapVacuum() can then propagate overly optimistic estimates
+		 * up the tree. Inserts can stall if they repeatedly visit pages that
+		 * have too little space for the new tuple.
+		 *
+		 * Measure free space even if the heap needed no redo or was restored
+		 * from a full-page image: neither updates the FSM. Release the heap
+		 * lock before doing I/O on either map.
 		 */
+		if (!XLogRecHasBlockRef(record, HEAP_PRUNE_BLKREF_FSM) &&
+			((xlrec.flags & (XLHP_HAS_REDIRECTIONS |
+							 XLHP_HAS_DEAD_ITEMS |
+							 XLHP_HAS_NOW_UNUSED_ITEMS)) || vmflags))
+			hint_space = PageGetHeapFreeSpace(BufferGetPage(buffer));
 		UnlockReleaseBuffer(buffer);
 	}
 
@@ -294,8 +315,7 @@ heap_xlog_prune_freeze(XLogReaderState *record)
 	if (BufferIsValid(vmbuffer))
 		UnlockReleaseBuffer(vmbuffer);
 
-	if (do_update_fsm)
-		XLogRecordPageWithFreeSpace(rlocator, blkno, freespace);
+	heap_xlog_update_fsm(record, rlocator, blkno, hint_space);
 }
 
 /*
@@ -687,7 +707,7 @@ heap_xlog_multi_insert(XLogReaderState *record)
 		 *
 		 * If setting the page all-frozen, we update the FSM regardless since,
 		 * once frozen, we lose the chance to update it during vacuum after
-		 * promotion. See comment in heap_xlog_prune_freeze() for details.
+		 * promotion.
 		 */
 		bool		update_fsm = false;
 

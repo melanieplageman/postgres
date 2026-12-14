@@ -168,8 +168,12 @@ some risk of that type than to pay the overhead of exclusive locking.
 Recovery
 --------
 
-The FSM is not explicitly WAL-logged. Instead, we rely on a bunch of
-self-correcting measures to repair possible corruption.
+Heap prune records can include a bottom-level FSM block and the new
+free space in bytes for the heap block. Redo updates the leaf independently
+of the heap and VM. Without a leaf reference, redo still records a hint
+from the heap page if the record prunes line pointers or sets VM bits.
+Other FSM updates, including propagation to upper pages, remain hints.
+We rely on self-correcting measures to repair possible corruption.
 
 First of all, whenever a value is set on an FSM page, the root node of the
 page is compared against the new value after bubbling up the change is
@@ -186,8 +190,8 @@ goes through fsm_set_avail(), so that the upper nodes on those pages are
 immediately updated.  Periodically, VACUUM calls FreeSpaceMapVacuum[Range]
 to propagate the new free-space info into the upper pages of the FSM tree.
 
-As a result when we write to the FSM we treat that as a hint and thus use
-MarkBufferDirtyHint() rather than MarkBufferDirty().  Every read here uses
+For updates not covered by a WAL record, we normally use
+MarkBufferDirtyHint() rather than MarkBufferDirty(). Every read here uses
 RBM_ZERO_ON_ERROR to bypass checksum mismatches and other verification
 failures.
 

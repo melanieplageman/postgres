@@ -208,7 +208,8 @@ static void prune_freeze_setup(PruneFreezeParams *params,
 static void heap_page_fix_vm_corruption(PruneState *prstate,
 										OffsetNumber offnum,
 										VMCorruptionType corruption_type);
-static void prune_freeze_fast_path(PruneState *prstate,
+static void prune_freeze_fast_path(const PruneFreezeParams *params,
+								   PruneState *prstate,
 								   PruneFreezeResult *presult);
 static void prune_freeze_plan(PruneState *prstate,
 							  OffsetNumber *off_loc);
@@ -351,6 +352,7 @@ heap_page_prune_opt(Relation relation, Buffer buffer, Buffer *vmbuffer,
 			params.relation = relation;
 			params.buffer = buffer;
 			params.vmbuffer = *vmbuffer;
+			params.fsmbuffer = InvalidBuffer;
 			params.reason = PRUNE_ON_ACCESS;
 			params.vistest = vistest;
 			params.cutoffs = NULL;
@@ -440,6 +442,8 @@ prune_freeze_setup(PruneFreezeParams *params,
 
 	/* cutoffs must be provided if we will attempt freezing */
 	Assert(!(params->options & HEAP_PAGE_PRUNE_FREEZE) || params->cutoffs);
+	Assert(params->reason != PRUNE_VACUUM_SCAN ||
+		   BufferIsValid(params->fsmbuffer));
 	prstate->attempt_freeze = (params->options & HEAP_PAGE_PRUNE_FREEZE) != 0;
 	prstate->attempt_set_vm = (params->options & HEAP_PAGE_PRUNE_SET_VM) != 0;
 	prstate->cutoffs = params->cutoffs;
@@ -1090,6 +1094,17 @@ heap_page_will_set_vm(PruneState *prstate, PruneReason reason,
 	return true;
 }
 
+/* Decide whether to refresh the FSM estimate after pruning this page */
+static bool
+heap_page_will_set_fsm(const PruneFreezeParams *params,
+					   int lpdead_items)
+{
+	/* Record space on VACUUM's last planned visit to this page */
+	return params->reason == PRUNE_VACUUM_SCAN &&
+		((params->options & HEAP_PAGE_PRUNE_SET_FSM) ||
+		 lpdead_items == 0);
+}
+
 /*
  * If the page is already all-frozen, or already all-visible and freezing
  * won't be attempted, there is no remaining work and we can use the fast path
@@ -1111,7 +1126,9 @@ heap_page_will_set_vm(PruneState *prstate, PruneReason reason,
  * when using the fast path.
  */
 static void
-prune_freeze_fast_path(PruneState *prstate, PruneFreezeResult *presult)
+prune_freeze_fast_path(const PruneFreezeParams *params,
+					   PruneState *prstate,
+					   PruneFreezeResult *presult)
 {
 	OffsetNumber maxoff = PageGetMaxOffsetNumber(prstate->page);
 	Page		page = prstate->page;
@@ -1129,6 +1146,10 @@ prune_freeze_fast_path(PruneState *prstate, PruneFreezeResult *presult)
 		PageClearPrunable(page);
 		MarkBufferDirtyHint(prstate->buffer, true);
 	}
+
+	if (heap_page_will_set_fsm(params, prstate->lpdead_items))
+		RecordPageWithFreeSpaceHint(params->fsmbuffer, prstate->block,
+									PageGetHeapFreeSpace(page));
 
 	if (PageIsEmpty(page))
 		return;
@@ -1160,10 +1181,9 @@ prune_freeze_fast_path(PruneState *prstate, PruneFreezeResult *presult)
  * specified page. If the page's visibility status has changed, update it in
  * the VM.
  *
- * Caller must have pin and buffer cleanup lock on the page.  Note that we
- * don't update the FSM information for page on caller's behalf.  Caller might
- * also need to account for a reduction in the length of the line pointer
- * array following array truncation by us.
+ * Caller must hold a pin and a cleanup lock on the heap buffer. If an FSM
+ * leaf is supplied and an update is called for, record the space remaining
+ * after any page changes.
  *
  * params contains the input parameters used to control freezing and pruning
  * behavior. See the definition of PruneFreezeParams for more on what each
@@ -1205,7 +1225,10 @@ heap_page_prune_and_freeze(PruneFreezeParams *params,
 	bool		do_prune;
 	bool		do_hint_prune;
 	bool		do_set_vm;
+	bool		do_update_fsm;
 	bool		did_tuple_hint_fpi;
+	bool		update_heap;
+	Buffer		fsmbuffer = params->fsmbuffer;
 	int64		fpi_before;
 	TransactionId conflict_xid;
 
@@ -1236,7 +1259,7 @@ heap_page_prune_and_freeze(PruneFreezeParams *params,
 		 ((prstate.old_vmbits & VISIBILITYMAP_ALL_VISIBLE) &&
 		  !prstate.attempt_freeze)))
 	{
-		prune_freeze_fast_path(&prstate, presult);
+		prune_freeze_fast_path(params, &prstate, presult);
 		return;
 	}
 
@@ -1311,6 +1334,9 @@ heap_page_prune_and_freeze(PruneFreezeParams *params,
 	Assert(!prstate.set_all_visible || (prstate.lpdead_items == 0));
 
 	do_set_vm = heap_page_will_set_vm(&prstate, params->reason, do_prune, do_freeze);
+	do_update_fsm = heap_page_will_set_fsm(params,
+										   prstate.lpdead_items);
+	update_heap = do_prune || do_freeze || do_set_vm;
 
 	/*
 	 * new_vmbits should be 0 regardless of whether or not the page is
@@ -1330,9 +1356,11 @@ heap_page_prune_and_freeze(PruneFreezeParams *params,
 	if (do_prune && TransactionIdFollows(prstate.latest_xid_removed, conflict_xid))
 		conflict_xid = prstate.latest_xid_removed;
 
-	/* Lock vmbuffer before entering a critical section */
+	/* Lock the map buffers before entering the critical section */
 	if (do_set_vm)
 		LockBuffer(prstate.vmbuffer, BUFFER_LOCK_EXCLUSIVE);
+	if (do_update_fsm && update_heap)
+		LockBuffer(fsmbuffer, BUFFER_LOCK_EXCLUSIVE);
 
 	/* Any error while applying the changes is critical */
 	START_CRIT_SECTION();
@@ -1360,12 +1388,15 @@ heap_page_prune_and_freeze(PruneFreezeParams *params,
 		 * Setting PD_ALL_VISIBLE is fully WAL-logged because it is forbidden
 		 * for the VM to be set and PD_ALL_VISIBLE to be clear.
 		 */
-		if (!do_freeze && !do_prune && !do_set_vm)
+		if (!update_heap)
 			MarkBufferDirtyHint(prstate.buffer, true);
 	}
 
-	if (do_prune || do_freeze || do_set_vm)
+	if (update_heap)
 	{
+		bool		fsm_changed = false;
+		uint16		space_avail = 0;
+
 		/* Apply the planned item changes and repair page fragmentation. */
 		if (do_prune)
 		{
@@ -1401,6 +1432,12 @@ heap_page_prune_and_freeze(PruneFreezeParams *params,
 		}
 
 		MarkBufferDirty(prstate.buffer);
+		if (do_update_fsm)
+		{
+			space_avail = PageGetHeapFreeSpace(prstate.page);
+			fsm_changed = FreeSpaceMapUpdate(prstate.block, space_avail,
+											 fsmbuffer);
+		}
 
 		/*
 		 * Emit a WAL XLOG_HEAP2_PRUNE* record showing what we did
@@ -1410,6 +1447,8 @@ heap_page_prune_and_freeze(PruneFreezeParams *params,
 			log_heap_prune_and_freeze(prstate.relation, prstate.buffer,
 									  do_set_vm ? prstate.vmbuffer : InvalidBuffer,
 									  do_set_vm ? prstate.new_vmbits : 0,
+									  fsm_changed ? fsmbuffer :
+									  InvalidBuffer, space_avail,
 									  conflict_xid,
 									  do_prune, /* cleanup lock */
 									  params->reason,
@@ -1424,6 +1463,14 @@ heap_page_prune_and_freeze(PruneFreezeParams *params,
 
 	if (do_set_vm)
 		LockBuffer(prstate.vmbuffer, BUFFER_LOCK_UNLOCK);
+	if (do_update_fsm)
+	{
+		if (!update_heap)
+			RecordPageWithFreeSpaceHint(fsmbuffer, prstate.block,
+										PageGetHeapFreeSpace(prstate.page));
+		else
+			LockBuffer(fsmbuffer, BUFFER_LOCK_UNLOCK);
+	}
 
 	/*
 	 * During its second pass over the heap, VACUUM calls
@@ -2639,7 +2686,8 @@ heap_log_freeze_plan(HeapTupleFreeze *tuples, int ntuples,
 }
 
 /*
- * Write an XLOG_HEAP2_PRUNE* WAL record
+ * Write an XLOG_HEAP2_PRUNE* record. If the FSM leaf changed, the caller
+ * supplies the dirty, locked buffer and the available space in bytes.
  *
  * This is used for several different page maintenance operations:
  *
@@ -2669,6 +2717,7 @@ heap_log_freeze_plan(HeapTupleFreeze *tuples, int ntuples,
 void
 log_heap_prune_and_freeze(Relation relation, Buffer buffer,
 						  Buffer vmbuffer, uint8 vmflags,
+						  Buffer fsmbuffer, uint16 space_avail,
 						  TransactionId conflict_xid,
 						  bool cleanup_lock,
 						  PruneReason reason,
@@ -2696,6 +2745,8 @@ log_heap_prune_and_freeze(Relation relation, Buffer buffer,
 	bool		heap_fpi_allowed = true;
 
 	Assert((vmflags & VISIBILITYMAP_VALID_BITS) == vmflags);
+
+	Assert(do_prune || nfrozen > 0 || do_set_vm);
 
 	xlrec.flags = 0;
 	regbuf_flags_heap = REGBUF_STANDARD;
@@ -2731,6 +2782,12 @@ log_heap_prune_and_freeze(Relation relation, Buffer buffer,
 
 	if (do_set_vm)
 		XLogRegisterBuffer(HEAP_PRUNE_BLKREF_VM, vmbuffer, 0);
+	if (BufferIsValid(fsmbuffer))
+	{
+		XLogRegisterBuffer(HEAP_PRUNE_BLKREF_FSM, fsmbuffer, 0);
+		XLogRegisterBufData(HEAP_PRUNE_BLKREF_FSM, &space_avail,
+							sizeof(space_avail));
+	}
 
 	if (nfrozen > 0)
 	{
@@ -2825,6 +2882,8 @@ log_heap_prune_and_freeze(Relation relation, Buffer buffer,
 			break;
 	}
 	recptr = XLogInsert(RM_HEAP2_ID, info);
+	if (BufferIsValid(fsmbuffer))
+		PageSetLSN(BufferGetPage(fsmbuffer), recptr);
 
 	if (do_set_vm)
 	{
