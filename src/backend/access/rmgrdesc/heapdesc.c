@@ -261,6 +261,27 @@ heap_desc(StringInfo buf, XLogReaderState *record)
 	}
 }
 
+/* Describe the FSM leaf independently of any heap or VM changes */
+static void
+prune_fsm_desc(StringInfo buf, XLogReaderState *record)
+{
+	if (!XLogRecHasBlockRef(record, HEAP_PRUNE_BLKREF_FSM))
+		return;
+
+	if (XLogRecHasBlockData(record, HEAP_PRUNE_BLKREF_FSM))
+	{
+		Size		len;
+		uint16		space_avail;
+		char	   *data = XLogRecGetBlockData(record, HEAP_PRUNE_BLKREF_FSM, &len);
+
+		Assert(len == sizeof(space_avail));
+		memcpy(&space_avail, data, sizeof(space_avail));
+		appendStringInfo(buf, ", fsm: %u bytes", space_avail);
+	}
+	else if (XLogRecHasBlockImage(record, HEAP_PRUNE_BLKREF_FSM))
+		appendStringInfoString(buf, ", fsm: full-page image");
+}
+
 void
 heap2_desc(StringInfo buf, XLogReaderState *record)
 {
@@ -273,6 +294,16 @@ heap2_desc(StringInfo buf, XLogReaderState *record)
 		info == XLOG_HEAP2_PRUNE_VACUUM_CLEANUP)
 	{
 		xl_heap_prune *xlrec = (xl_heap_prune *) rec;
+
+		if (!XLogRecHasBlockRef(record, HEAP_PRUNE_BLKREF_HEAP))
+		{
+			BlockNumber heapblk;
+
+			memcpy(&heapblk, rec, sizeof(heapblk));
+			appendStringInfo(buf, "FSM only, heap blk: %u", heapblk);
+			prune_fsm_desc(buf, record);
+			return;
+		}
 
 		if (xlrec->flags & XLHP_HAS_CONFLICT_HORIZON)
 		{
@@ -295,6 +326,7 @@ heap2_desc(StringInfo buf, XLogReaderState *record)
 				vmflags |= VISIBILITYMAP_ALL_FROZEN;
 			appendStringInfo(buf, ", vm_flags: 0x%02X", vmflags);
 		}
+		prune_fsm_desc(buf, record);
 
 		if (XLogRecHasBlockData(record, HEAP_PRUNE_BLKREF_HEAP))
 		{

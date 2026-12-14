@@ -43,6 +43,7 @@
 #define HEAP_PAGE_PRUNE_FREEZE				(1 << 1)
 #define HEAP_PAGE_PRUNE_ALLOW_FAST_PATH		(1 << 2)
 #define HEAP_PAGE_PRUNE_SET_VM				(1 << 3)
+#define HEAP_PAGE_PRUNE_SET_FSM				(1 << 4)
 
 typedef struct BulkInsertStateData *BulkInsertState;
 typedef struct GlobalVisState GlobalVisState;
@@ -272,6 +273,8 @@ typedef struct PruneFreezeParams
 	 * and set the VM after pruning if the page is all-visible/all-frozen.
 	 */
 	Buffer		vmbuffer;
+	/* Pinned FSM leaf for VACUUM, otherwise InvalidBuffer */
+	Buffer		fsmbuffer;
 
 	/*
 	 * The reason pruning was performed.  It is used to set the WAL record
@@ -286,6 +289,10 @@ typedef struct PruneFreezeParams
 	 * LP_UNUSED during pruning.
 	 *
 	 * HEAP_PAGE_PRUNE_FREEZE indicates that we will also freeze tuples.
+	 *
+	 * HEAP_PAGE_PRUNE_SET_FSM requests an FSM update on this visit. VACUUM
+	 * sets it when there will be no second pass; otherwise it still updates
+	 * pages with no remaining LP_DEAD items, since it won't revisit them.
 	 */
 	int			options;
 
@@ -457,7 +464,7 @@ extern void heap_page_prune_execute(Buffer buffer, bool lp_truncate_only,
 									OffsetNumber *nowunused, int nunused);
 extern void heap_get_root_tuples(Page page, OffsetNumber *root_offsets);
 extern void log_heap_prune_and_freeze(Relation relation, Buffer buffer,
-									  Buffer vmbuffer, uint8 vmflags,
+									  Buffer vmbuffer, uint8 vmflags, Buffer fsmbuffer, uint16 space_avail,
 									  TransactionId conflict_xid,
 									  bool cleanup_lock,
 									  PruneReason reason,

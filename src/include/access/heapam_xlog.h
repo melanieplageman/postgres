@@ -261,14 +261,23 @@ typedef struct xl_heap_update
 
 #define SizeOfHeapUpdate	(offsetof(xl_heap_update, new_offnum) + sizeof(OffsetNumber))
 
+/*
+ * The VM and FSM references are optional. The FSM block data is the new
+ * uint16 free-space byte count for the slot identified by the heap block.
+ */
 #define HEAP_PRUNE_BLKREF_HEAP		0
 #define HEAP_PRUNE_BLKREF_VM		1
+#define HEAP_PRUNE_BLKREF_FSM		2
 
 /*
  * These structures and flags encode VACUUM pruning and freezing and on-access
  * pruning page modifications.
  *
- * xl_heap_prune is the main record.  The XLHP_HAS_* flags indicate which
+ * If a VACUUM scan only updates the FSM, its only block reference is
+ * HEAP_PRUNE_BLKREF_FSM. Its main data is the heap BlockNumber identifying
+ * the slot in that leaf, since there is no heap block reference.
+ *
+ * Otherwise xl_heap_prune is the main record. The XLHP_HAS_* flags indicate which
  * "sub-records" are included and the other XLHP_* flags provide additional
  * information about the conditions for replay.
  *

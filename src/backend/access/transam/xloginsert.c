@@ -722,9 +722,11 @@ XLogRecordAssemble(RmgrId rmid, uint8 info,
 		 * If needs_backup is true or WAL checking is enabled for current
 		 * resource manager, log a full-page write for the current block.
 		 *
-		 * Do not force an image for a REGBUF_NO_CHANGE buffer.
+		 * Do not force a consistency image for a REGBUF_NO_CHANGE buffer,
+		 * or for an FSM page: unlogged hints elsewhere on the FSM page can
+		 * legitimately differ between primary and standby.
 		 */
-		if (regbuf->flags & REGBUF_NO_CHANGE)
+		if ((regbuf->flags & REGBUF_NO_CHANGE) || regbuf->forkno == FSM_FORKNUM)
 			include_image = needs_backup;
 		else
 			include_image = needs_backup || (info & XLR_CHECK_CONSISTENCY) != 0;

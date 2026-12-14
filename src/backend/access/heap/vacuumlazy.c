@@ -436,11 +436,10 @@ static bool lazy_scan_new_or_empty(LVRelState *vacrel, Buffer buf,
 								   bool sharelock, Buffer vmbuffer);
 static int	lazy_scan_prune(LVRelState *vacrel, Buffer buf,
 							BlockNumber blkno, Page page,
-							Buffer vmbuffer,
-							bool *has_lpdead_items, bool *vm_page_frozen);
+							Buffer vmbuffer, Buffer fsmbuffer, bool *vm_page_frozen);
 static bool lazy_scan_noprune(LVRelState *vacrel, Buffer buf,
 							  BlockNumber blkno, Page page,
-							  bool *has_lpdead_items);
+							  Buffer fsmbuffer);
 static void lazy_vacuum(LVRelState *vacrel);
 static bool lazy_vacuum_all_indexes(LVRelState *vacrel);
 static void lazy_vacuum_heap_rel(LVRelState *vacrel);
@@ -1285,6 +1284,7 @@ lazy_scan_heap(LVRelState *vacrel)
 	BlockNumber orig_eager_scan_success_limit =
 		vacrel->eager_scan_remaining_successes; /* for logging */
 	Buffer		vmbuffer = InvalidBuffer;
+	Buffer		fsmbuffer = InvalidBuffer;
 	bool		strategy_cleared = false;
 	const int	initprog_index[] = {
 		PROGRESS_VACUUM_PHASE,
@@ -1325,7 +1325,6 @@ lazy_scan_heap(LVRelState *vacrel)
 		Page		page;
 		bool		was_eager_scanned = false;
 		int			ndeleted = 0;
-		bool		has_lpdead_items;
 		void	   *per_buffer_data = NULL;
 		bool		vm_page_frozen = false;
 		bool		got_cleanup_lock = false;
@@ -1357,15 +1356,18 @@ lazy_scan_heap(LVRelState *vacrel)
 			TidStoreMemoryUsage(vacrel->dead_items) > vacrel->dead_items_info->max_bytes)
 		{
 			/*
-			 * Before beginning index vacuuming, we release any pin we may
-			 * hold on the visibility map page.  This isn't necessary for
-			 * correctness, but we do it anyway to avoid holding the pin
-			 * across a lengthy, unrelated operation.
+			 * Release the VM and FSM pins rather than holding them across
+			 * index vacuuming.
 			 */
 			if (BufferIsValid(vmbuffer))
 			{
 				ReleaseBuffer(vmbuffer);
 				vmbuffer = InvalidBuffer;
+			}
+			if (BufferIsValid(fsmbuffer))
+			{
+				ReleaseBuffer(fsmbuffer);
+				fsmbuffer = InvalidBuffer;
 			}
 
 			/* Perform a round of index and heap vacuuming */
@@ -1420,11 +1422,11 @@ lazy_scan_heap(LVRelState *vacrel)
 								 blkno, InvalidOffsetNumber);
 
 		/*
-		 * Pin the visibility map page in case we need to mark the page
-		 * all-visible.  In most cases this will be very cheap, because we'll
-		 * already have the correct page pinned anyway.
+		 * Pin the VM and FSM pages before locking the heap. Most iterations
+		 * reuse the pins from the previous heap block.
 		 */
 		visibilitymap_pin(vacrel->rel, blkno, &vmbuffer);
+		FreeSpaceMapPin(vacrel->rel, blkno, &fsmbuffer);
 
 		/*
 		 * We need a buffer cleanup lock to prune HOT chains and defragment
@@ -1454,7 +1456,7 @@ lazy_scan_heap(LVRelState *vacrel)
 		 * for a cleanup lock and call lazy_scan_prune().
 		 */
 		if (!got_cleanup_lock &&
-			!lazy_scan_noprune(vacrel, buf, blkno, page, &has_lpdead_items))
+			!lazy_scan_noprune(vacrel, buf, blkno, page, fsmbuffer))
 		{
 			/*
 			 * lazy_scan_noprune could not do all required processing.  Wait
@@ -1481,8 +1483,7 @@ lazy_scan_heap(LVRelState *vacrel)
 		 */
 		if (got_cleanup_lock)
 			ndeleted = lazy_scan_prune(vacrel, buf, blkno, page,
-									   vmbuffer,
-									   &has_lpdead_items, &vm_page_frozen);
+									   vmbuffer, fsmbuffer, &vm_page_frozen);
 
 		/*
 		 * Count an eagerly scanned page as a failure or a success.
@@ -1538,55 +1539,22 @@ lazy_scan_heap(LVRelState *vacrel)
 				vacrel->eager_scan_remaining_fails--;
 		}
 
-		/*
-		 * Now drop the buffer lock and, potentially, update the FSM.
-		 *
-		 * Our goal is to update the freespace map the last time we touch the
-		 * page. If we'll process a block in the second pass, we may free up
-		 * additional space on the page, so it is better to update the FSM
-		 * after the second pass. If the relation has no indexes, or if index
-		 * vacuuming is disabled, there will be no second heap pass; if this
-		 * particular page has no dead items, the second heap pass will not
-		 * touch this page. So, in those cases, update the FSM now.
-		 *
-		 * Note: In corner cases, it's possible to miss updating the FSM
-		 * entirely. If index vacuuming is currently enabled, we'll skip the
-		 * FSM update now. But if failsafe mode is later activated, or there
-		 * are so few dead tuples that index vacuuming is bypassed, there will
-		 * also be no opportunity to update the FSM later, because we'll never
-		 * revisit this page. Since updating the FSM is desirable but not
-		 * absolutely required, that's OK.
-		 */
-		if (vacrel->nindexes == 0
-			|| !vacrel->do_index_vacuuming
-			|| !has_lpdead_items)
+		UnlockReleaseBuffer(buf);
+
+		/* Periodically propagate newly freed space to upper FSM pages */
+		if (vacrel->nindexes == 0 && ndeleted > 0 &&
+			blkno - next_fsm_block_to_vacuum >= VACUUM_FSM_EVERY_PAGES)
 		{
-			Size		freespace = PageGetHeapFreeSpace(page);
-
-			UnlockReleaseBuffer(buf);
-			RecordPageWithFreeSpace(vacrel->rel, blkno, freespace);
-
-			/*
-			 * Periodically perform FSM vacuuming to make newly-freed space
-			 * visible on upper FSM pages. This is done after vacuuming if the
-			 * table has indexes. There will only be newly-freed space if we
-			 * held the cleanup lock and lazy_scan_prune() was called.
-			 */
-			if (got_cleanup_lock && vacrel->nindexes == 0 && ndeleted > 0 &&
-				blkno - next_fsm_block_to_vacuum >= VACUUM_FSM_EVERY_PAGES)
-			{
-				FreeSpaceMapVacuumRange(vacrel->rel, next_fsm_block_to_vacuum,
-										blkno);
-				next_fsm_block_to_vacuum = blkno;
-			}
+			FreeSpaceMapVacuumRange(vacrel->rel, next_fsm_block_to_vacuum, blkno);
+			next_fsm_block_to_vacuum = blkno;
 		}
-		else
-			UnlockReleaseBuffer(buf);
 	}
 
 	vacrel->blkno = InvalidBlockNumber;
 	if (BufferIsValid(vmbuffer))
 		ReleaseBuffer(vmbuffer);
+	if (BufferIsValid(fsmbuffer))
+		ReleaseBuffer(fsmbuffer);
 
 	/*
 	 * Report that everything is now scanned. We never skip scanning the last
@@ -1983,7 +1951,7 @@ lazy_scan_new_or_empty(LVRelState *vacrel, Buffer buf, BlockNumber blkno,
 				log_heap_prune_and_freeze(vacrel->rel, buf,
 										  vmbuffer,
 										  VISIBILITYMAP_ALL_VISIBLE |
-										  VISIBILITYMAP_ALL_FROZEN,
+										  VISIBILITYMAP_ALL_FROZEN, InvalidBuffer, 0,
 										  InvalidTransactionId, /* conflict xid */
 										  false,	/* cleanup lock */
 										  PRUNE_VACUUM_SCAN,	/* reason */
@@ -2026,9 +1994,6 @@ cmpOffsetNumbers(const void *a, const void *b)
  * vmbuffer is the buffer containing the VM block with visibility information
  * for the heap block, blkno.
  *
- * *has_lpdead_items is set to true or false depending on whether, upon return
- * from this function, any LP_DEAD items are still present on the page.
- *
  * *vm_page_frozen is set to true if the page is newly set all-frozen in the
  * VM. The caller currently only uses this for determining whether an eagerly
  * scanned page was successfully set all-frozen.
@@ -2041,7 +2006,7 @@ lazy_scan_prune(LVRelState *vacrel,
 				BlockNumber blkno,
 				Page page,
 				Buffer vmbuffer,
-				bool *has_lpdead_items,
+				Buffer fsmbuffer,
 				bool *vm_page_frozen)
 {
 	Relation	rel = vacrel->rel;
@@ -2050,6 +2015,7 @@ lazy_scan_prune(LVRelState *vacrel,
 		.relation = rel,
 		.buffer = buf,
 		.vmbuffer = vmbuffer,
+		.fsmbuffer = fsmbuffer,
 		.reason = PRUNE_VACUUM_SCAN,
 		.options = HEAP_PAGE_PRUNE_FREEZE | HEAP_PAGE_PRUNE_SET_VM,
 		.vistest = vacrel->vistest,
@@ -2075,6 +2041,8 @@ lazy_scan_prune(LVRelState *vacrel,
 	 */
 	if (vacrel->nindexes == 0)
 		params.options |= HEAP_PAGE_PRUNE_MARK_UNUSED_NOW;
+	if (vacrel->nindexes == 0 || !vacrel->do_index_vacuuming)
+		params.options |= HEAP_PAGE_PRUNE_SET_FSM;
 
 	/*
 	 * Allow skipping full inspection of pages that the VM indicates are
@@ -2146,9 +2114,6 @@ lazy_scan_prune(LVRelState *vacrel,
 	if (presult.hastup)
 		vacrel->nonempty_pages = blkno + 1;
 
-	/* Did we find LP_DEAD items? */
-	*has_lpdead_items = (presult.lpdead_items > 0);
-
 	return presult.ndeleted;
 }
 
@@ -2167,17 +2132,14 @@ lazy_scan_prune(LVRelState *vacrel,
  * one or more tuples on the page.  We always return true for non-aggressive
  * callers.
  *
- * If this function returns true, *has_lpdead_items gets set to true or false
- * depending on whether, upon return from this function, any LP_DEAD items are
- * present on the page. If this function returns false, *has_lpdead_items
- * is not updated.
+ * Record free space only if this is our last planned visit to the page.
  */
 static bool
 lazy_scan_noprune(LVRelState *vacrel,
 				  Buffer buf,
 				  BlockNumber blkno,
 				  Page page,
-				  bool *has_lpdead_items)
+				  Buffer fsmbuffer)
 {
 	OffsetNumber offnum,
 				maxoff;
@@ -2363,8 +2325,8 @@ lazy_scan_noprune(LVRelState *vacrel,
 	if (hastup)
 		vacrel->nonempty_pages = blkno + 1;
 
-	/* Did we find LP_DEAD items? */
-	*has_lpdead_items = (lpdead_items > 0);
+	if (lpdead_items == 0 || vacrel->nindexes == 0 || !vacrel->do_index_vacuuming)
+		RecordPageWithFreeSpaceHint(fsmbuffer, blkno, PageGetHeapFreeSpace(page));
 
 	/* Caller won't need to call lazy_scan_prune with same page */
 	return true;
@@ -2867,7 +2829,7 @@ lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber blkno, Buffer buffer,
 	{
 		log_heap_prune_and_freeze(vacrel->rel, buffer,
 								  vmflags != 0 ? vmbuffer : InvalidBuffer,
-								  vmflags,
+								  vmflags, InvalidBuffer, 0,
 								  conflict_xid,
 								  false,	/* no cleanup lock required */
 								  PRUNE_VACUUM_CLEANUP,

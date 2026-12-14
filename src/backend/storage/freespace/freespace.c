@@ -216,16 +216,34 @@ FreeSpaceMapPin(Relation rel, BlockNumber heapBlk, Buffer *buf)
 	*buf = fsm_readbuf(rel, addr, true);
 }
 
-/* Update a pinned leaf when there is no WAL record for the operation */
-void
-RecordPageWithFreeSpaceHint(Buffer buf, BlockNumber heapBlk, Size avail)
+/* Set a slot in a pinned, exclusively locked FSM leaf */
+static bool
+fsm_set_space(BlockNumber heapBlk, Size spaceAvail, Buffer fsmbuffer)
 {
 	uint16		slot;
 	FSMAddress	addr PG_USED_FOR_ASSERTS_ONLY = fsm_get_location(heapBlk, &slot);
 
-	Assert(BufferGetBlockNumber(buf) == fsm_logical_to_physical(addr));
+	Assert(BufferGetBlockNumber(fsmbuffer) == fsm_logical_to_physical(addr));
+	Assert(BufferIsLockedByMeInMode(fsmbuffer, BUFFER_LOCK_EXCLUSIVE));
+	return fsm_set_avail(BufferGetPage(fsmbuffer), slot, fsm_space_avail_to_cat(spaceAvail));
+}
+
+/* Update the locked FSM leaf and mark it dirty if it changed */
+bool
+FreeSpaceMapUpdate(BlockNumber heapBlk, Size spaceAvail, Buffer fsmbuffer)
+{
+	if (!fsm_set_space(heapBlk, spaceAvail, fsmbuffer))
+		return false;
+	MarkBufferDirty(fsmbuffer);
+	return true;
+}
+
+/* Update a pinned leaf when there is no WAL record for the operation */
+void
+RecordPageWithFreeSpaceHint(Buffer buf, BlockNumber heapBlk, Size avail)
+{
 	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
-	if (fsm_set_avail(BufferGetPage(buf), slot, fsm_space_avail_to_cat(avail)))
+	if (fsm_set_space(heapBlk, avail, buf))
 		MarkBufferDirtyHint(buf, false);
 	LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 }
@@ -604,7 +622,7 @@ fsm_readbuf(Relation rel, FSMAddress addr, bool extend)
 	/*
 	 * For reading we use ZERO_ON_ERROR mode, and initialize the page if
 	 * necessary.  The FSM information is not accurate anyway, so it's better
-	 * to clear corrupt pages than error out. Since the FSM changes are not
+	 * to clear corrupt pages than error out. Since not all FSM changes are
 	 * WAL-logged, the so-called torn page problem on crash can lead to pages
 	 * with corrupt headers, for example.
 	 *
