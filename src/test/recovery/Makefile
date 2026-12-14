@@ -10,8 +10,10 @@
 #-------------------------------------------------------------------------
 
 EXTRA_INSTALL=contrib/pg_prewarm \
+	contrib/pg_freespacemap \
 	contrib/pg_stat_statements \
 	contrib/pg_visibility \
+	contrib/pg_walinspect \
 	contrib/test_decoding \
 	src/test/modules/injection_points \
 	src/test/modules/test_wait_lsn
