@@ -261,6 +261,9 @@ typedef struct xl_heap_update
 
 #define SizeOfHeapUpdate	(offsetof(xl_heap_update, new_offnum) + sizeof(OffsetNumber))
 
+#define HEAP_PRUNE_BLKREF_HEAP		0
+#define HEAP_PRUNE_BLKREF_VM		1
+
 /*
  * These structures and flags encode VACUUM pruning and freezing and on-access
  * pruning page modifications.

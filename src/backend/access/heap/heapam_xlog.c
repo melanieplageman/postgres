@@ -80,7 +80,7 @@ heap_xlog_prune_freeze(XLogReaderState *record)
 	Size		freespace = 0;
 	bool		do_update_fsm = false;
 
-	XLogRecGetBlockTag(record, 0, &rlocator, NULL, &blkno);
+	XLogRecGetBlockTag(record, HEAP_PRUNE_BLKREF_HEAP, &rlocator, NULL, &blkno);
 	memcpy(&xlrec, maindataptr, SizeOfHeapPrune);
 	maindataptr += SizeOfHeapPrune;
 
@@ -128,7 +128,7 @@ heap_xlog_prune_freeze(XLogReaderState *record)
 	 * If we have a full-page image of the heap block, restore it and we're
 	 * done with the heap block.
 	 */
-	if (XLogReadBufferForRedoExtended(record, 0, RBM_NORMAL,
+	if (XLogReadBufferForRedoExtended(record, HEAP_PRUNE_BLKREF_HEAP, RBM_NORMAL,
 									  (xlrec.flags & XLHP_CLEANUP_LOCK) != 0,
 									  &buffer) == BLK_NEEDS_REDO)
 	{
@@ -143,7 +143,7 @@ heap_xlog_prune_freeze(XLogReaderState *record)
 		Size		datalen;
 		xlhp_freeze_plan *plans;
 		OffsetNumber *frz_offsets;
-		char	   *dataptr = XLogRecGetBlockData(record, 0, &datalen);
+		char	   *dataptr = XLogRecGetBlockData(record, HEAP_PRUNE_BLKREF_HEAP, &datalen);
 		bool		do_prune;
 
 		heap_xlog_deserialize_prune_and_freeze(dataptr, xlrec.flags,
@@ -272,7 +272,7 @@ heap_xlog_prune_freeze(XLogReaderState *record)
 	 * on replaying changes to the VM.
 	 */
 	if ((vmflags & VISIBILITYMAP_VALID_BITS) &&
-		XLogReadBufferForRedoExtended(record, 1,
+		XLogReadBufferForRedoExtended(record, HEAP_PRUNE_BLKREF_VM,
 									  RBM_ZERO_ON_ERROR,
 									  false,
 									  &vmbuffer) == BLK_NEEDS_REDO)
