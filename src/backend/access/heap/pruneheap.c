@@ -2726,10 +2726,11 @@ log_heap_prune_and_freeze(Relation relation, Buffer buffer,
 	 * page image, the arrays can be omitted.
 	 */
 	XLogBeginInsert();
-	XLogRegisterBuffer(0, buffer, regbuf_flags_heap);
+	XLogRegisterBuffer(HEAP_PRUNE_BLKREF_HEAP, buffer,
+					   regbuf_flags_heap);
 
 	if (do_set_vm)
-		XLogRegisterBuffer(1, vmbuffer, 0);
+		XLogRegisterBuffer(HEAP_PRUNE_BLKREF_VM, vmbuffer, 0);
 
 	if (nfrozen > 0)
 	{
@@ -2744,9 +2745,9 @@ log_heap_prune_and_freeze(Relation relation, Buffer buffer,
 		nplans = heap_log_freeze_plan(frozen, nfrozen, plans, frz_offsets);
 
 		freeze_plans.nplans = nplans;
-		XLogRegisterBufData(0, &freeze_plans,
+		XLogRegisterBufData(HEAP_PRUNE_BLKREF_HEAP, &freeze_plans,
 							offsetof(xlhp_freeze_plans, plans));
-		XLogRegisterBufData(0, plans,
+		XLogRegisterBufData(HEAP_PRUNE_BLKREF_HEAP, plans,
 							sizeof(xlhp_freeze_plan) * nplans);
 	}
 	if (nredirected > 0)
@@ -2754,9 +2755,9 @@ log_heap_prune_and_freeze(Relation relation, Buffer buffer,
 		xlrec.flags |= XLHP_HAS_REDIRECTIONS;
 
 		redirect_items.ntargets = nredirected;
-		XLogRegisterBufData(0, &redirect_items,
+		XLogRegisterBufData(HEAP_PRUNE_BLKREF_HEAP, &redirect_items,
 							offsetof(xlhp_prune_items, data));
-		XLogRegisterBufData(0, redirected,
+		XLogRegisterBufData(HEAP_PRUNE_BLKREF_HEAP, redirected,
 							sizeof(OffsetNumber[2]) * nredirected);
 	}
 	if (ndead > 0)
@@ -2764,9 +2765,9 @@ log_heap_prune_and_freeze(Relation relation, Buffer buffer,
 		xlrec.flags |= XLHP_HAS_DEAD_ITEMS;
 
 		dead_items.ntargets = ndead;
-		XLogRegisterBufData(0, &dead_items,
+		XLogRegisterBufData(HEAP_PRUNE_BLKREF_HEAP, &dead_items,
 							offsetof(xlhp_prune_items, data));
-		XLogRegisterBufData(0, dead,
+		XLogRegisterBufData(HEAP_PRUNE_BLKREF_HEAP, dead,
 							sizeof(OffsetNumber) * ndead);
 	}
 	if (nunused > 0)
@@ -2774,13 +2775,13 @@ log_heap_prune_and_freeze(Relation relation, Buffer buffer,
 		xlrec.flags |= XLHP_HAS_NOW_UNUSED_ITEMS;
 
 		unused_items.ntargets = nunused;
-		XLogRegisterBufData(0, &unused_items,
+		XLogRegisterBufData(HEAP_PRUNE_BLKREF_HEAP, &unused_items,
 							offsetof(xlhp_prune_items, data));
-		XLogRegisterBufData(0, unused,
+		XLogRegisterBufData(HEAP_PRUNE_BLKREF_HEAP, unused,
 							sizeof(OffsetNumber) * nunused);
 	}
 	if (nfrozen > 0)
-		XLogRegisterBufData(0, frz_offsets,
+		XLogRegisterBufData(HEAP_PRUNE_BLKREF_HEAP, frz_offsets,
 							sizeof(OffsetNumber) * nfrozen);
 
 	/*

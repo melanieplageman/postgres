@@ -296,7 +296,7 @@ heap2_desc(StringInfo buf, XLogReaderState *record)
 			appendStringInfo(buf, ", vm_flags: 0x%02X", vmflags);
 		}
 
-		if (XLogRecHasBlockData(record, 0))
+		if (XLogRecHasBlockData(record, HEAP_PRUNE_BLKREF_HEAP))
 		{
 			Size		datalen;
 			OffsetNumber *redirected;
@@ -309,7 +309,9 @@ heap2_desc(StringInfo buf, XLogReaderState *record)
 			xlhp_freeze_plan *plans;
 			OffsetNumber *frz_offsets;
 
-			char	   *cursor = XLogRecGetBlockData(record, 0, &datalen);
+			char	   *cursor =
+				XLogRecGetBlockData(record, HEAP_PRUNE_BLKREF_HEAP,
+									&datalen);
 
 			heap_xlog_deserialize_prune_and_freeze(cursor, xlrec->flags,
 												   &nplans, &plans, &frz_offsets,
