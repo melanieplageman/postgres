@@ -567,6 +567,7 @@ ResourceOwnerForgetBufferIO(ResourceOwner owner, Buffer buffer)
 extern void WritebackContextInit(WritebackContext *context, int *max_pending);
 extern void IssuePendingWritebacks(WritebackContext *wb_context, IOContext io_context);
 
+extern void ReservePrivateRefCountEntry(void);
 extern void TrackNewBufferPin(Buffer buf);
 
 /*
@@ -594,10 +595,9 @@ extern void TerminateBufferIO(BufferDesc *buf, bool clear_dirty, uint64 set_flag
 
 /* freelist.c */
 extern IOContext IOContextForStrategy(BufferAccessStrategy strategy);
-extern BufferDesc *GetBufferFromRing(BufferAccessStrategy strategy,
-									 uint64 *buf_state);
-extern void AddBufferToRing(BufferAccessStrategy strategy, BufferDesc *buf);
-extern BufferDesc *GetBufferFromClocksweep(uint64 *buf_state);
+extern Buffer GetBufferFromRing(BufferAccessStrategy strategy, uint64 *victim_state);
+extern void SetCurrentRingBuffer(BufferAccessStrategy strategy, Buffer bufnum);
+extern Buffer GetBufferFromClocksweep(uint64 *victim_state);
 extern bool StrategyRejectBuffer(BufferAccessStrategy strategy,
 								 BufferDesc *buf, uint64 buf_state);
 
